@@ -19,10 +19,12 @@ import json
 import math
 import os
 import threading
+import time
 
 import rclpy
 from rclpy.node import Node
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
 from std_msgs.msg import String, UInt8MultiArray
@@ -95,18 +97,30 @@ class C05Planner(Node):
         self.cmd_pub = self.create_publisher(TwistStamped if self.stamped else Twist, g("cmd_topic"), 10)
         self.status_pub = self.create_publisher(String, g("status_topic"), 10)
         self.yellow_pub = self.create_publisher(String, g("yellow_topic"), 10)
-        self.create_subscription(Odometry, g("pose_topic"), self.on_odom, 50)
-        self.create_subscription(String, g("observations_topic"), self.on_obs, 10)
-        self.create_subscription(String, g("guard_topic"), self.on_guard, 10)
-        self.create_subscription(String, g("restart_topic"), self.on_restart, 1)
+        # separate callback groups: images / inputs / control must not wait
+        # for each other (v0.2.1 ran everything in one group -> 2 Hz commands)
+        self.g_ctrl = MutuallyExclusiveCallbackGroup()
+        self.g_in = MutuallyExclusiveCallbackGroup()
+        self.g_img = MutuallyExclusiveCallbackGroup()
+        self.g_misc = MutuallyExclusiveCallbackGroup()
+        self.create_subscription(Odometry, g("pose_topic"), self.on_odom, 50, callback_group=self.g_in)
+        self.create_subscription(String, g("observations_topic"), self.on_obs, 10, callback_group=self.g_in)
+        self.create_subscription(String, g("guard_topic"), self.on_guard, 10, callback_group=self.g_misc)
+        self.create_subscription(String, g("restart_topic"), self.on_restart, 1, callback_group=self.g_misc)
         self.ir_correct = g("ir_correct")
-        self.create_subscription(UInt8MultiArray, g("ir_topic"), self.on_ir, 50)
-        self.create_service(Trigger, g("start_service"), self.srv_start)
-        self.create_service(Trigger, g("stop_service"), self.srv_stop)
+        self.create_subscription(UInt8MultiArray, g("ir_topic"), self.on_ir, 50, callback_group=self.g_in)
+        self.create_service(Trigger, g("start_service"), self.srv_start, callback_group=self.g_misc)
+        self.create_service(Trigger, g("stop_service"), self.srv_stop, callback_group=self.g_misc)
         # bring-up: read the photo file and pre-compute the route before the start
         self.m.prestart()
-        self.create_timer(0.05, self.tick)
-        self.create_timer(0.2, self.pub_status)
+        self.m.async_plan = True
+        self.cmd = (0.0, 0.0)
+        self.cmd_t = 0.0
+        self.tick_dt = []
+        self.create_timer(0.05, self.tick, callback_group=self.g_ctrl)
+        self.create_timer(0.05, self.publish_cmd, callback_group=self.g_misc)
+        self.create_timer(0.2, self.pub_status, callback_group=self.g_misc)
+        threading.Thread(target=self.plan_loop, daemon=True).start()
         # camera line correction
         self.line_on = g("line_correct")
         self.calib_file = os.path.expanduser(g("line_calib_file"))
@@ -115,15 +129,17 @@ class C05Planner(Node):
             self.bias = tuple(json.load(open(self.calib_file))["bias"])
             self.get_logger().info("line calibration loaded: %s" % (self.bias,))
         except (OSError, ValueError, KeyError):
-            self.get_logger().warn("no line calibration file (%s): using zero bias" % self.calib_file)
+            self.get_logger().warn("no line calibration file (%s): camera line correction OFF "
+                                   "(run /c05/calibrate_lines first)" % self.calib_file)
+            self.line_on = False
         self.gcam = None
         self.depth = None
         self.last_line = 0.0
         self.line_period = 1.0 / max(0.5, g("line_rate"))
         self.calib_frames = None
-        self.create_subscription(Image, g("color_topic"), self.on_color, 2)
-        self.create_subscription(Image, g("depth_topic"), self.on_depth, 2)
-        self.create_service(Trigger, "/c05/calibrate_lines", self.srv_calib)
+        self.create_subscription(Image, g("color_topic"), self.on_color, 1, callback_group=self.g_img)
+        self.create_subscription(Image, g("depth_topic"), self.on_depth, 1, callback_group=self.g_img)
+        self.create_service(Trigger, "/c05/calibrate_lines", self.srv_calib, callback_group=self.g_misc)
         if g("udp_port"):
             threading.Thread(target=self.udp_loop, args=(g("udp_port"),), daemon=True).start()
 
@@ -182,9 +198,11 @@ class C05Planner(Node):
         P = apply_bias(P, self.bias)
         with self.lock:
             pose = self.pose_at(t)
-            if self.m.state == "running" and pose is not None and len(P):
-                # pose_at() is the raw odometry pose at image time
-                self.m.line_update([tuple(p) for p in P], pose)
+            running = self.m.state == "running"
+        if running and pose is not None and len(P):
+            # raw odometry pose at image time; the update itself is cheap to
+            # apply and runs outside the control lock
+            self.m.line_update([tuple(p) for p in P], pose)
 
     def srv_calib(self, req, resp):
         """Robot standing still at the precisely placed start pose: collect
@@ -318,17 +336,28 @@ class C05Planner(Node):
 
     # ---------------- control ----------------
     def tick(self):
+        t0 = time.time()
         v = w = 0.0
         with self.lock:
             pose = self.field_pose()
             dets, self.dets = self.dets, []
             if self.m.state == "running" and pose is not None:
                 v, w = self.m.step(self.now(), pose, dets)
-                self.announce_yellow(pose)
+                self.announce_yellow(self.m.corrected(pose))
         if self.forward_only:
             v = max(0.0, v)
-        v = min(self.v_max, v)
-        w = max(-self.w_max, min(self.w_max, w))
+        self.cmd = (min(self.v_max, v), max(-self.w_max, min(self.w_max, w)))
+        self.cmd_t = time.time()
+        self.tick_dt.append(time.time() - t0)
+        self.tick_dt = self.tick_dt[-100:]
+
+    def publish_cmd(self):
+        """Always 20 Hz with a fresh stamp (Guard drops anything older than
+        0.25 s). If the control tick has not produced a command for 0.3 s the
+        command is zero."""
+        v, w = self.cmd
+        if time.time() - self.cmd_t > 0.3 or self.m.state != "running":
+            v = w = 0.0
         if self.stamped:
             msg = TwistStamped()
             msg.header.stamp = self.get_clock().now().to_msg()
@@ -337,7 +366,12 @@ class C05Planner(Node):
         else:
             msg = Twist()
             msg.linear.x, msg.angular.z = float(v), float(w)
-        self.cmd_pub.publish(msg)     # zero before the start and after the end
+        self.cmd_pub.publish(msg)
+
+    def plan_loop(self):
+        while rclpy.ok():
+            if not self.m.plan_worker(self.lock):
+                time.sleep(0.02)
 
     def announce_yellow(self, pose):
         """Tell the Guard we are about to cross a diamond outline on purpose.
@@ -356,6 +390,8 @@ class C05Planner(Node):
         with self.lock:
             st = self.m.status(self.now())
             st["guard_latched"] = bool(self.guard.get("boundary_latched"))
+            st["odom_pose"] = None if self.field_pose() is None else [round(v, 3) for v in self.field_pose()]
+            st["tick_ms_max"] = int(1000 * max(self.tick_dt)) if self.tick_dt else None
         self.status_pub.publish(String(data=json.dumps(st, ensure_ascii=False)))
 
 

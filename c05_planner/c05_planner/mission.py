@@ -9,6 +9,7 @@ Flow agreed with the team:
 import json
 import math
 import os
+import time
 
 from .field import Field, RULES
 from .scoreboard import Scoreboard
@@ -165,6 +166,10 @@ class Mission:
         self.explore_phase = None
         self.time_offset = 0.0  # second attempt continues the clock
         self.next_leg = None
+        self.async_plan = False
+        self.plan_request = None
+        self.solve_ms = 0
+        self.last_pose = None
         self.corr = [0.0, 0.0, 0.0]  # odometry correction (dx, dy, dyaw) from camera lines / IR
         self.line_fixes = 0
         self.ir_prev = [False] * 4
@@ -207,7 +212,8 @@ class Mission:
         return (raw[0] + self.corr[0], raw[1] + self.corr[1], wrap(raw[2] + self.corr[2]))
 
     def line_update(self, pts, raw_pose, gate=0.15, min_inliers=8, gain=0.8,
-                    max_step=0.05, max_turn=math.radians(3.0), lam=5.0, ang_tol=math.radians(15)):
+                    max_step=0.02, max_turn=math.radians(1.5), lam=5.0, ang_tol=math.radians(15),
+                    max_total=0.25):
         """Camera black-line points (robot frame) -> pose correction.
         1) RANSAC fits up to 3 straight lines in the points (a shadow blob or
            the logo rarely forms a clean 2 cm straight line);
@@ -265,6 +271,16 @@ class Mission:
         if n > max_step:
             dx, dy = dx * max_step / n, dy * max_step / n
         dth = max(-max_turn, min(max_turn, dth))
+        # sanity: a correction that runs away means wrong matches or a bad
+        # camera calibration -> stop trusting the camera for this run
+        if math.hypot(self.corr[0] + dx, self.corr[1] + dy) > max_total or \
+                abs(self.corr[2] + dth) > math.radians(12):
+            if not getattr(self, "line_disabled", False):
+                self.log("line correction disabled: total correction too large %s" % (self.corr,))
+            self.line_disabled = True
+            return False
+        if getattr(self, "line_disabled", False):
+            return False
         self.corr[0] += dx
         self.corr[1] += dy
         self.corr[2] += dth
@@ -354,6 +370,7 @@ class Mission:
         if self.state != "running":
             return 0.0, 0.0
         pose = self.corrected(pose)
+        self.last_pose = pose
         tl = self.time_left(now)
         if tl <= 0:
             self.state = "done"
@@ -363,7 +380,12 @@ class Mission:
         # perception -> scoreboard
         before = [(b.id, b.state) for b in self.sb.bottles]
         self.pl.cov.mark(pose)
-        self.sb.update_detections(list(detections), now,
+        dets = []
+        for d in detections:
+            d = dict(d)
+            d.setdefault("r", math.hypot(d["x"] - pose[0], d["y"] - pose[1]))
+            dets.append(d)
+        self.sb.update_detections(dets, now,
                                   lambda x, y: self.cam.reliable(pose, x, y))
         self.sb.tick(now)
         if [(b.id, b.state) for b in self.sb.bottles] != before:
@@ -440,19 +462,50 @@ class Mission:
 
     # ---------------------------------------------------------------- helpers
     def _replan(self, now, pose, tl):
-        cur = self.target
+        if self.async_plan:
+            # the ROS node runs plan_worker() in a background thread; the
+            # control tick never waits for the solver
+            self.plan_request = (now, pose, tl)
+            self.last_replan = now
+            self.dirty = False
+            return
+        self._apply_route(self._compute_route(pose, tl), now, pose)
+
+    def _compute_route(self, pose, tl):
         route = self.pl.solve(pose, tl, explore=True, budget_s=0.15)
-        self.last_replan = now
-        self.dirty = False
         if not route:
             # nothing fits the estimate: still go for the closest bottle instead
             # of spinning (the time estimate is conservative)
             cands = self.pl.build_nodes(pose, explore=True)
             if cands:
                 route = [min(cands, key=lambda n: self.pl.travel(pose[:2], (n.x, n.y)))]
-            else:
-                self.route, self.target, self.path = [], None, []
-                return
+        return route
+
+    def plan_worker(self, lock):
+        """Call repeatedly from a background thread. Solves outside the lock,
+        applies the result inside it."""
+        req = self.plan_request
+        if req is None:
+            return False
+        self.plan_request = None
+        now, pose, tl = req
+        t0 = time.time()
+        route = self._compute_route(pose, tl)
+        p0 = self.last_pose or pose
+        path = self._plan_path(p0, route[0]) if route else None
+        self.solve_ms = int(1000 * (time.time() - t0))
+        with lock:
+            if self.state == "running":
+                self._apply_route(route, now, self.last_pose or pose, path)
+        return True
+
+    def _apply_route(self, route, now, pose, path=None):
+        cur = self.target
+        self.last_replan = now
+        self.dirty = False
+        if not route:
+            self.route, self.target, self.path = [], None, []
+            return
         new = route[0]
         # hysteresis: keep the current target unless the new plan is clearly better
         if cur is not None and not self._same(cur, new):
@@ -463,7 +516,11 @@ class Mission:
             self.next_leg = None
         self.route = route
         self.target = new
-        self.path = self._plan_path(pose, new) or []
+        # a path computed a moment ago is fine if its start is still close
+        if path and math.hypot(path[0][0] - pose[0], path[0][1] - pose[1]) < 0.10:
+            self.path = list(path)
+        else:
+            self.path = self._plan_path(pose, new) or []
 
     @staticmethod
     def _same(a, b):
@@ -483,7 +540,8 @@ class Mission:
             bx, by = p[-1]
             d = math.hypot(bx - ax, by - ay) or 1.0
             ex, ey = bx + 0.06 * (bx - ax) / d, by + 0.06 * (by - ay) / d
-            if self.f.legal(ex, ey):
+            cx, cy, cr = self.f.circle
+            if self.f.legal(ex, ey) and math.hypot(ex - cx, ey - cy) > cr + 0.15:
                 p = p + [(ex, ey)]
         return p
 
@@ -683,6 +741,10 @@ class Mission:
     def status(self, now=None):
         d = self.sb.summary()
         d.update({"state": self.state, "mode": self.mode,
+                  "pose": None if self.last_pose is None else [round(v, 3) for v in self.last_pose],
+                  "corr": [round(self.corr[0], 3), round(self.corr[1], 3), round(math.degrees(self.corr[2]), 2)],
+                  "line_fixes": self.line_fixes, "line_disabled": getattr(self, "line_disabled", False),
+                  "solve_ms": self.solve_ms, "tracks": len(self.sb.bottles),
                   "time_left": None if (self.t0 is None or now is None) else round(self.time_left(now), 1),
                   "target": None if self.target is None else {
                       "kind": self.target.kind, "x": round(self.target.x, 3), "y": round(self.target.y, 3),

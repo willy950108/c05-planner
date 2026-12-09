@@ -103,6 +103,7 @@ class Planner:
         self.explore_discount = explore_discount
         self.max_attempts = max_attempts
         self.yellow_bonus = yellow_bonus
+        self.circle_keepout = 0.20   # bottles closer than r+0.20 to the circle centre are skipped
         self.rng = random.Random(seed)
         self.viewpoints = self._make_viewpoints()
         self.last_route = []
@@ -281,6 +282,9 @@ class Planner:
         for b in self.sb.targets():
             if b.attempts >= self.max_attempts:
                 continue
+            cx, cy, cr = self.f.circle
+            if math.hypot(b.x - cx, b.y - cy) < cr + self.circle_keepout:
+                continue   # hitting it would push the robot toward the centre circle
             if self.f.ir_safe and self.f.pivot_clearance(b.x, b.y) < 0 \
                     and not self._straight_out(b):
                 continue   # could hit it but not turn round afterwards (no reversing)
@@ -292,8 +296,13 @@ class Planner:
             nodes += self.explore_nodes(pose)
         return nodes
 
-    def solve(self, pose, time_left, explore=True, budget_s=0.25):
+    def solve(self, pose, time_left, explore=True, budget_s=0.25, max_bottles=14):
         nodes = self.build_nodes(pose, explore)
+        # cap the problem size: keep the most promising bottles (value / distance)
+        bn = [n for n in nodes if n.kind == "bottle"]
+        if len(bn) > max_bottles:
+            bn.sort(key=lambda n: -n.value / (0.3 + math.hypot(n.x - pose[0], n.y - pose[1])))
+            nodes = bn[:max_bottles] + [n for n in nodes if n.kind != "bottle"]
         if not nodes:
             return []
         # pairwise travel times (cached Dijkstra per source cell)

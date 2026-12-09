@@ -107,61 +107,109 @@ class Scoreboard:
                 "states": by, "unseen": self.unseen_count()}
 
     # ---------- camera updates ----------
-    def update_detections(self, dets, now, visible_fn):
-        """dets: list of dict(color in COLORS|'fallen', x, y, conf) in field frame.
-        visible_fn(x, y) -> True if that ground point is inside the reliable view."""
+    def update_detections(self, dets, now, visible_fn, max_range=1.3):
+        """dets: list of dict(color in COLORS|'fallen', x, y[, r]) in field frame,
+        r = distance from the robot (m). visible_fn(x, y) -> True if that
+        ground point is inside the reliable view.
+
+        Robust against the real vision stream (first robot run 2026-12-09
+        produced 100+ ghost tracks): far detections (> max_range) are ignored,
+        the gate grows with range, a new bottle is only 'tentative' until it is
+        seen twice, duplicates are merged, and no colour can exceed the count
+        the rules allow."""
         used = set()
         for d in dets:
             c = d["color"]
-            best, bd = None, self.assoc_radius
-            for b in self.bottles:
-                if b.state in ("missing",):
+            r = d.get("r", 0.6)
+            if r > max_range:
+                continue
+            gate = 0.12 + 0.12 * r
+            best, bd = None, gate
+            for bt in self.bottles:
+                if bt.state == "missing" or bt.id in used:
                     continue
-                if c != "fallen" and b.color != c:
+                if c != "fallen" and bt.color != c:
                     continue
-                if c == "fallen" and b.state == "fallen":
+                if c == "fallen" and bt.state == "fallen":
                     continue
-                dd = math.hypot(b.x - d["x"], b.y - d["y"])
-                if dd < bd and b.id not in used:
-                    best, bd = b, dd
+                dd = math.hypot(bt.x - d["x"], bt.y - d["y"])
+                if dd < bd:
+                    best, bd = bt, dd
             if c == "fallen":
                 if best is not None and best.state in ("hit_pending", "upright", "expected"):
                     self._set(best, "fallen", now, "seen fallen")
                     used.add(best.id)
                 continue
+            if best is None and self._color_full(c):
+                # colour already at its rule count: this must be one we know
+                cands = [bt for bt in self.bottles if bt.color == c and bt.state not in ("missing", "fallen")
+                         and bt.id not in used]
+                if cands:
+                    best = min(cands, key=lambda bt: math.hypot(bt.x - d["x"], bt.y - d["y"]))
+                    if math.hypot(best.x - d["x"], best.y - d["y"]) > 0.5:
+                        continue
+                else:
+                    continue
             if best is None:
-                nb = Bottle(c, d["x"], d["y"], "upright", 1.0, "camera")
-                nb.seen, nb.last_seen = 1, now
+                nb = Bottle(c, d["x"], d["y"], "tentative", 0.5, "camera")
+                nb.seen, nb.last_seen, nb.first_seen = 1, now, now
                 self.bottles.append(nb)
                 used.add(nb.id)
-                # a camera bottle replaces a soft prior of the same color nearby-ish
-                self._absorb_prior(nb)
                 continue
             used.add(best.id)
-            a = 0.3 if best.seen > 2 else 0.6
+            a = 0.3 if best.seen > 2 else 0.5
             best.x += a * (d["x"] - best.x)
             best.y += a * (d["y"] - best.y)
             best.seen += 1
             best.misses = 0
             best.last_seen = now
-            best.conf = 1.0
-            if best.state == "expected":
+            if best.state == "tentative" and best.seen >= 2:
+                best.conf = 1.0
+                self._set(best, "upright", now, "confirmed new")
+                self._absorb_prior(best)
+            elif best.state == "expected":
+                best.conf = 1.0
                 self._set(best, "upright", now, "confirmed")
             elif best.state == "hit_pending" and now - best.hit_time > 1.5:
                 self._set(best, "upright", now, "still standing")
+        # tentative tracks that were not confirmed quickly are dropped
+        self.bottles = [bt for bt in self.bottles
+                        if not (bt.state == "tentative" and now - bt.last_seen > 2.0)]
         # negative evidence: things we expected in view but did not see
-        for b in self.bottles:
-            if b.id in used or b.state not in ("expected", "upright", "hit_pending"):
+        for bt in self.bottles:
+            if bt.id in used or bt.state not in ("expected", "upright", "hit_pending"):
                 continue
-            if visible_fn(b.x, b.y):
-                b.misses += 1
-                if b.state == "hit_pending" and b.misses >= 3:
-                    self._set(b, "fallen", now, "gone after hit")
-                elif b.state == "expected" and b.misses >= (6 if b.source == "photo" else 3):
-                    self._set(b, "missing", now, "not at expected spot")
-                elif b.state == "upright" and b.misses >= 8:
-                    # probably knocked by something else or a false detection
-                    self._set(b, "fallen" if b.seen >= 3 else "missing", now, "vanished")
+            if visible_fn(bt.x, bt.y):
+                bt.misses += 1
+                if bt.state == "hit_pending" and bt.misses >= 3:
+                    self._set(bt, "fallen", now, "gone after hit")
+                elif bt.state == "expected" and bt.misses >= (6 if bt.source == "photo" else 3):
+                    self._set(bt, "missing", now, "not at expected spot")
+                elif bt.state == "upright" and bt.misses >= 8:
+                    # never hit by us: treat as a false/moved detection, no points
+                    self._set(bt, "missing", now, "vanished")
+        self._merge_duplicates(now)
+
+    def _color_full(self, c):
+        n = sum(1 for bt in self.bottles if bt.color == c and bt.state not in ("missing",)
+                and bt.source != "prior")
+        return n >= self.rules["counts"].get(c, 99)
+
+    def _merge_duplicates(self, now, radius=0.12):
+        act = [bt for bt in self.bottles if bt.state in ("tentative", "upright", "expected")]
+        drop = set()
+        for i, p in enumerate(act):
+            if p.id in drop:
+                continue
+            for q in act[i + 1:]:
+                if q.id in drop or q.color != p.color:
+                    continue
+                if math.hypot(p.x - q.x, p.y - q.y) < radius:
+                    keep, gone = (p, q) if p.seen >= q.seen else (q, p)
+                    keep.seen += gone.seen
+                    drop.add(gone.id)
+        if drop:
+            self.bottles = [bt for bt in self.bottles if bt.id not in drop]
 
     def _absorb_prior(self, nb):
         for b in self.bottles:

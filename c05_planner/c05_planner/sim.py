@@ -26,7 +26,7 @@ def point_in_rect(px, py, x, y, yaw, fp, pad):
 class Sim:
     def __init__(self, bottles, field=None, seed=0, det_p=0.85, noise=0.02,
                  knock_p=0.92, odom_noise=0.0, ir_mode="off", line_corr=False,
-                 cam_bias=(0.0, 0.0, 0.0)):
+                 cam_bias=(0.0, 0.0, 0.0), async_plan=False, far_dets=False):
         self.f = field or Field()
         self.rng = random.Random(seed)
         self.bottles = [SimBottle(*b) for b in bottles]
@@ -35,10 +35,22 @@ class Sim:
         self.ir_mode = ir_mode         # off | latch | correct
         self.line_corr = line_corr     # camera black-line localisation
         self.cam_bias = cam_bias       # residual calibration error (dx, dy, dyaw)
+        self.async_plan = async_plan   # emulate the ROS node's background planner
+        self.far_dets = far_dets       # emulate the real vision: far, noisy, duplicated boxes
 
     def detect(self, pose, cam):
         out = []
         for b in self.bottles:
+            if self.far_dets:
+                r = math.hypot(b.x - pose[0], b.y - pose[1])
+                a = math.atan2(b.y - pose[1], b.x - pose[0]) - pose[2]
+                a = (a + math.pi) % (2 * math.pi) - math.pi
+                if 0.3 < r < 2.35 and abs(a) < 0.6:
+                    for _ in range(2 if self.rng.random() < 0.2 else 1):   # duplicate boxes
+                        sd = 0.02 + 0.06 * r
+                        out.append({"color": "fallen" if b.fallen else b.color,
+                                    "x": b.x + self.rng.gauss(0, sd), "y": b.y + self.rng.gauss(0, sd)})
+                continue
             if not cam.sees(pose, b.x, b.y):
                 continue
             r = math.hypot(b.x - pose[0], b.y - pose[1])
@@ -109,6 +121,7 @@ class Sim:
 
     def run(self, mission, dt=0.05, verbose=False):
         mission.prestart()
+        mission.async_plan = self.async_plan
         x, y, yaw = mission.start_pose
         mission.run_start(0.0)
         t = 0.0
@@ -137,6 +150,9 @@ class Sim:
             if self.ir_mode == "correct":
                 mission.ir_update(self.f.ir_black(x, y, yaw), (bx, by, byaw))
             v, w = mission.step(t, (bx, by, byaw), dets)
+            if self.async_plan and int(t / dt) % 4 == 3:     # result arrives ~0.2 s later
+                import contextlib
+                mission.plan_worker(contextlib.nullcontext())
             # simple acceleration limits
             v_cur += max(-0.5 * dt * 4, min(0.5 * dt * 4, v - v_cur))
             w_cur += max(-6 * dt, min(6 * dt, w - w_cur))
@@ -178,6 +194,8 @@ class Sim:
         return {"score": self.score(), "believed": mission.sb.score(), "out": out,
                 "drift_cm": round(100 * math.hypot(bx + mission.corr[0] - x, by + mission.corr[1] - y), 1),
                 "line_fixes": mission.line_fixes,
+                "tracks": len(mission.sb.bottles),
+                "max_tracks": getattr(mission, "_max_tracks", None),
                 "ir_fixes": mission.ir_fixes,
                 "fallen": sum(b.fallen for b in self.bottles), "mode": mission.mode,
                 "trace": trace, "t": round(t, 1)}
