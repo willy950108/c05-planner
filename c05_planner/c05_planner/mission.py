@@ -23,6 +23,77 @@ def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
 
 
+def _bspline_step(P):
+    """One cubic B-spline subdivision step, endpoints kept."""
+    if len(P) < 3:
+        return list(P)
+    out = [P[0], ((P[0][0] + P[1][0]) / 2, (P[0][1] + P[1][1]) / 2)]
+    for i in range(1, len(P) - 1):
+        a, b, c = P[i - 1], P[i], P[i + 1]
+        out.append(((a[0] + 6 * b[0] + c[0]) / 8, (a[1] + 6 * b[1] + c[1]) / 8))
+        out.append(((b[0] + c[0]) / 2, (b[1] + c[1]) / 2))
+    out.append(P[-1])
+    return out
+
+
+def _seg_proj(px, py, sg):
+    x1, y1, x2, y2 = sg
+    dx, dy = x2 - x1, y2 - y1
+    L2 = dx * dx + dy * dy
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / L2))
+    mx, my = x1 + t * dx, y1 + t * dy
+    return mx, my, math.hypot(px - mx, py - my)
+
+
+def _ransac_lines(Q, rng, max_lines=3, tol=0.015, min_pts=6, iters=60):
+    """Greedy RANSAC: returns [(inlier_points, unit_direction)]."""
+    pts = list(Q)
+    out = []
+    for _ in range(max_lines):
+        if len(pts) < min_pts:
+            break
+        best = None
+        for _ in range(iters):
+            a, b_ = rng.sample(pts, 2)
+            dx, dy = b_[0] - a[0], b_[1] - a[1]
+            L = math.hypot(dx, dy)
+            if L < 0.05:
+                continue
+            ux, uy = dx / L, dy / L
+            inl = [p for p in pts if abs((p[0] - a[0]) * uy - (p[1] - a[1]) * ux) < tol]
+            if best is None or len(inl) > len(best[0]):
+                best = (inl, (ux, uy))
+        if best is None or len(best[0]) < min_pts:
+            break
+        inl = best[0]
+        # refit direction by PCA
+        mx = sum(p[0] for p in inl) / len(inl)
+        my = sum(p[1] for p in inl) / len(inl)
+        sxx = sum((p[0] - mx) ** 2 for p in inl)
+        syy = sum((p[1] - my) ** 2 for p in inl)
+        sxy = sum((p[0] - mx) * (p[1] - my) for p in inl)
+        th = 0.5 * math.atan2(2 * sxy, sxx - syy)
+        out.append((inl, (math.cos(th), math.sin(th))))
+        ids = set(map(id, inl))
+        pts = [p for p in pts if id(p) not in ids]
+    return out
+
+
+def _solve3(A, b):
+    M = [row[:] + [b[i]] for i, row in enumerate(A)]
+    for i in range(3):
+        p = max(range(i, 3), key=lambda r: abs(M[r][i]))
+        if abs(M[p][i]) < 1e-12:
+            return None
+        M[i], M[p] = M[p], M[i]
+        for r in range(3):
+            if r != i:
+                f = M[r][i] / M[i][i]
+                for k in range(i, 4):
+                    M[r][k] -= f * M[i][k]
+    return [M[i][3] / M[i][i] for i in range(3)]
+
+
 def load_prior_file(path, field):
     """Accepts the photo tool JSON or bottle-coordinates.json.
     Returns (bottles, problems). bottles = [(color, x_m, y_m, label)]."""
@@ -66,7 +137,8 @@ def load_prior_file(path, field):
 class Mission:
     def __init__(self, field=None, start="left", prior_file=None, mode="auto",
                  run_time=RULES["run_time"], v_max=0.21, w_max=2.0,
-                 stuck_time=5.0, replan_period=1.0, log=print):
+                 stuck_time=5.0, replan_period=1.0, log=print, forward_only=False,
+                 cam_offset=0.06):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file
@@ -77,7 +149,8 @@ class Mission:
         self.replan_period = replan_period
         self.log = log
         self.sb = Scoreboard()
-        self.cam = Camera()
+        self.cam = Camera(offset=cam_offset)
+        self.forward_only = forward_only     # team Guard rejects linear.x < 0
         self.pl = Planner(self.f, self.sb, self.cam, v=v_max * 0.9, w=w_max * 0.8)
         self.state = "init"
         self.mode = None
@@ -92,6 +165,10 @@ class Mission:
         self.explore_phase = None
         self.time_offset = 0.0  # second attempt continues the clock
         self.next_leg = None
+        self.corr = [0.0, 0.0, 0.0]  # odometry correction (dx, dy, dyaw) from camera lines / IR
+        self.line_fixes = 0
+        self.ir_prev = [False] * 4
+        self.ir_fixes = 0
 
     # ------------------------------------------------------------------ setup
     def prestart(self, pose=None):
@@ -126,6 +203,105 @@ class Mission:
             getattr(self.pl, "last_route_time", 0)))
         return self.mode
 
+    def corrected(self, raw):
+        return (raw[0] + self.corr[0], raw[1] + self.corr[1], wrap(raw[2] + self.corr[2]))
+
+    def line_update(self, pts, raw_pose, gate=0.15, min_inliers=8, gain=0.8,
+                    max_step=0.05, max_turn=math.radians(3.0), lam=5.0, ang_tol=math.radians(15)):
+        """Camera black-line points (robot frame) -> pose correction.
+        1) RANSAC fits up to 3 straight lines in the points (a shadow blob or
+           the logo rarely forms a clean 2 cm straight line);
+        2) each fitted line must match a KNOWN straight map line (walls, outer
+           frame; diamonds and circle excluded) in direction (+-15 deg) and
+           distance (gate) - otherwise it is ignored;
+        3) one damped Gauss-Newton point-to-line step on the matched points."""
+        if pts is None or len(pts) < min_inliers:
+            return False
+        x, y, yaw = self.corrected(raw_pose)
+        c, s = math.cos(yaw), math.sin(yaw)
+        Q = []
+        for px, py in pts:
+            qx, qy = x + c * px - s * py, y + s * px + c * py
+            if any(abs(qx - dx) + abs(qy - dy) < 0.24 for dx, dy in self.f.diamonds):
+                continue
+            Q.append((qx, qy))
+        lines = _ransac_lines(Q, self._rng())
+        segs = self._map_lines()
+        A = [[lam, 0.0, 0.0], [0.0, lam, 0.0], [0.0, 0.0, lam * 0.2]]
+        b = [0.0, 0.0, 0.0]
+        n_in = 0
+        for inl, (ux, uy) in lines:
+            best = None
+            for sg in segs:
+                sx, sy = sg[2] - sg[0], sg[3] - sg[1]
+                L = math.hypot(sx, sy)
+                cosang = abs(ux * sx + uy * sy) / L
+                if cosang < math.cos(ang_tol):
+                    continue
+                ds = [_seg_proj(qx, qy, sg) for qx, qy in inl]
+                md = sum(d[2] for d in ds) / len(ds)
+                # the detected line must overlap the painted segment
+                if md < gate and (best is None or md < best[0]):
+                    best = (md, sg, ds)
+            if best is None:
+                continue
+            for (qx, qy), (mx, my, d) in zip(inl, best[2]):
+                if d < 1e-6:
+                    continue
+                nx, ny = (qx - mx) / d, (qy - my) / d
+                J = (nx, ny, nx * -(qy - y) + ny * (qx - x))
+                for i in range(3):
+                    b[i] -= J[i] * d
+                    for j in range(3):
+                        A[i][j] += J[i] * J[j]
+                n_in += 1
+        if n_in < min_inliers:
+            return False
+        sol = _solve3(A, b)
+        if sol is None:
+            return False
+        dx, dy, dth = (gain * v for v in sol)
+        n = math.hypot(dx, dy)
+        if n > max_step:
+            dx, dy = dx * max_step / n, dy * max_step / n
+        dth = max(-max_turn, min(max_turn, dth))
+        self.corr[0] += dx
+        self.corr[1] += dy
+        self.corr[2] += dth
+        self.line_fixes += 1
+        return True
+
+    def _rng(self):
+        if not hasattr(self, "_r"):
+            import random
+            self._r = random.Random(7)
+        return self._r
+
+    def _map_lines(self):
+        if not hasattr(self, "_ml"):
+            f = self.f
+            self._ml = list(f.segments.values()) + [
+                (0, f.lhw, f.W, f.lhw), (0, f.H - f.lhw, f.W, f.H - f.lhw),
+                (f.lhw, 0, f.lhw, f.H), (f.W - f.lhw, 0, f.W - f.lhw, f.H)]
+        return self._ml
+
+    def ir_update(self, states, raw_pose, gain=0.7, gate=0.09):
+        """IR as a localisation aid, not a kill switch: when a sensor starts
+        reading black, the robot knows that sensor is on a painted line, so
+        the pose is pulled toward the nearest line by the perpendicular gap."""
+        x, y, yaw = self.corrected(raw_pose)
+        c, s = math.cos(yaw), math.sin(yaw)
+        for i, (st, pts) in enumerate(zip(states, self.f.ir_points)):
+            if st and not self.ir_prev[i]:
+                px, py = x + c * pts[0] - s * pts[1], y + s * pts[0] + c * pts[1]
+                qx, qy, d = self.f.nearest_line_point(px, py)
+                if self.f.lhw < d < gate:
+                    k = gain * (d - self.f.lhw) / d
+                    self.corr[0] += k * (qx - px)
+                    self.corr[1] += k * (qy - py)
+                    self.ir_fixes += 1
+            self.ir_prev[i] = bool(st)
+
     def run_start(self, now):
         self.t0 = now - self.time_offset
         self.state = "running"
@@ -137,7 +313,8 @@ class Mission:
         kept; fallen bottles are skipped unless the referees stand them up
         again (bottles_reset=True)."""
         elapsed = now - self.t0 if self.t0 is not None else 0.0
-        self.start_name = start or self.start_name
+        # team rule: the second attempt starts from the OTHER start zone
+        self.start_name = start or ("left" if self.start_name == "right" else "right")
         sx, sy, syaw = self.f.starts[self.start_name]
         self.start_pose = (sx, sy, math.radians(syaw))
         self.attempt = getattr(self, "attempt", 1) + 1
@@ -153,6 +330,7 @@ class Mission:
         self.sb.attempt_start = len(self.sb.events)
         self.sb.score_offset = self.sb.score()
         self.pl.set_lap(self.start_name)
+        self.corr = [0.0, 0.0, 0.0]
         self.target, self.path, self.route = None, [], []
         self.hist.clear()
         self.recover_until = None
@@ -171,6 +349,7 @@ class Mission:
         Returns (v, w)."""
         if self.state != "running":
             return 0.0, 0.0
+        pose = self.corrected(pose)
         tl = self.time_left(now)
         if tl <= 0:
             self.state = "done"
@@ -221,8 +400,25 @@ class Mission:
                 self.target.ref.attempts += 1
             self.target = None
             behind = (pose[0] - 0.12 * math.cos(pose[2]), pose[1] - 0.12 * math.sin(pose[2]))
-            cmd = (-0.15, 0.0) if self.f.legal(*behind) else (0.0, self.w_max * 0.7)
-            self.recover_until = (now + 0.8, cmd)
+            if not self.forward_only and self.f.pose_ok(behind[0], behind[1], pose[2]):
+                cmd, dur = (-0.15, 0.0), 0.8
+            else:
+                # forward-only: turn toward the most open safe heading, then re-plan
+                best = None
+                for k in range(1, 12):
+                    for sgn in (1, -1):
+                        a = sgn * k * math.pi / 12
+                        h = pose[2] + a
+                        free = 0.0
+                        while free < 0.4 and self.f.pose_ok(pose[0] + (free + 0.05) * math.cos(h),
+                                                           pose[1] + (free + 0.05) * math.sin(h), h):
+                            free += 0.05
+                        if best is None or free > best[0] + 1e-9:
+                            best = (free, a)
+                a = best[1] if best else math.pi / 2
+                cmd = self._pivot(pose, a)
+                dur = abs(a) / max(0.1, self.w_max)
+            self.recover_until = (now + dur, cmd)
             self.hist.clear()
             return cmd
 
@@ -231,7 +427,7 @@ class Mission:
             self._replan(now, pose, tl)
 
         v, w = self._follow(now, pose)
-        self.hist.append((now, pose[0], pose[1], v))
+        self.hist.append((now, pose[0], pose[1], v, pose[2]))
         return v, w
 
     # ---------------------------------------------------------------- helpers
@@ -271,6 +467,8 @@ class Mission:
 
     def _plan_path(self, pose, node):
         p = self.pl.path_to(pose, node)
+        if p and len(p) >= 2:
+            p = self._smooth_path(pose, p)
         if p and node.kind == "bottle" and len(p) >= 2:
             # drive 6 cm through the bottle so the bumper really hits it
             ax, ay = p[-2]
@@ -280,6 +478,28 @@ class Mission:
             if self.f.legal(ex, ey):
                 p = p + [(ex, ey)]
         return p
+
+    def _smooth_path(self, pose, pts):
+        """Curvature-continuous path: start tangent to the current heading
+        (so the robot curves away instead of pivoting), then cubic B-spline
+        subdivision (C2 = no cusps, continuous curvature). Every smoothed piece
+        is checked against the field; if smoothing would cut a corner too close
+        to a line, use less smoothing, and finally the plain polyline."""
+        x, y, yaw = pose[0], pose[1], pose[2]
+        lead = None
+        for d in (0.15, 0.10, 0.06):
+            q = (x + d * math.cos(yaw), y + d * math.sin(yaw))
+            if self.f.segment_legal((x, y), q) and self.f.segment_legal(q, pts[1] if len(pts) > 1 else pts[0]):
+                lead = q
+                break
+        base = [pts[0]] + ([lead] if lead else []) + list(pts[1:])
+        for iters in (4, 3, 2, 1):
+            cur = base
+            for _ in range(iters):
+                cur = _bspline_step(cur)
+            if all(self.f.segment_legal(a, b, step=0.01) for a, b in zip(cur, cur[1:])):
+                return cur
+        return pts
 
     def _follow(self, now, pose):
         x, y, yaw = pose
@@ -302,41 +522,87 @@ class Mission:
                     self.target = None
                     self.dirty = True
                     return 0.0, 0.0
-                return 0.0, max(-self.w_max, min(self.w_max, 2.5 * err))
+                return self._pivot(pose, err)
         # drop waypoints already reached
-        while len(self.path) > 1 and math.hypot(self.path[0][0] - x, self.path[0][1] - y) < 0.06:
+        while len(self.path) > 1 and (
+                math.hypot(self.path[0][0] - x, self.path[0][1] - y) < 0.06 or
+                ((self.path[1][0] - self.path[0][0]) * (x - self.path[0][0]) +
+                 (self.path[1][1] - self.path[0][1]) * (y - self.path[0][1])) > 0) \
+                and self.f.segment_legal((x, y), self.path[1]):
             self.path.pop(0)
-        # corner-to-corner tracking: never aim past a corner (cutting corners
-        # is how a line gets crossed near the tip of a wall)
+        # 1) smooth pure pursuit: carrot L ahead along the path, speed from the
+        #    curvature, only if the predicted arc keeps every check clean
+        cmd = self._smooth(pose)
+        if cmd is not None:
+            self.pivot_dir = None
+            if len(self.path) == 1 and math.hypot(self.path[0][0] - x, self.path[0][1] - y) < 0.04:
+                self.path = []
+                if self.target.kind == "bottle":
+                    self.dirty = True
+            return cmd
+        # 2) fallback: corner-to-corner tracking, never aiming past a corner
         gx, gy = self.path[0]
         err = wrap(math.atan2(gy - y, gx - x) - yaw)
         if abs(err) > 0.5:
             w = math.copysign(self.w_max * 0.9, err)
-            v = 0.07 if abs(err) < 1.6 else 0.0      # keep rolling through the turn
+            v = min(0.07, self.v_max * 0.4) if abs(err) < 1.6 else 0.0   # keep rolling through the turn
+            if self.f.ir_safe and self.f.pivot_clearance(x, y) > 0:
+                v = 0.0     # no reversing: never roll into a spot we cannot turn in
             if v and self._arc_safe(pose, v, w):
                 return v, w
-            return 0.0, w
+            return self._pivot(pose, err)
+        self.pivot_dir = None
         v = self.v_max * max(0.25, math.cos(err) ** 2)
         w = max(-self.w_max, min(self.w_max, 3.0 * err))
         if not self._arc_safe(pose, v, w):
             # would brush a line: turn on the spot toward the waypoint, and if
             # already aligned, re-plan; if that keeps failing, back off.
             self.blocked = getattr(self, "blocked", 0) + 1
+            if self.blocked == 3:
+                self.path = self._plan_path(pose, self.target) or self.path
             if self.blocked > 10:
                 self.blocked = 0
                 self.dirty = True
                 behind = (x - 0.10 * math.cos(yaw), y - 0.10 * math.sin(yaw))
-                if self.f.hard_ok(*behind):
+                if not self.forward_only and self.f.pose_ok(behind[0], behind[1], yaw):
                     self.recover_until = (now + 0.5, (-0.12, 0.0))
                     return -0.12, 0.0
             if abs(err) > 0.05:
-                return 0.0, max(-self.w_max, min(self.w_max, 3.0 * err))
+                return self._pivot(pose, err)
             return 0.0, 0.0
         self.blocked = 0
         if len(self.path) == 1 and math.hypot(gx - x, gy - y) < 0.03:
             self.path = []
             if self.target.kind == "bottle":
                 self.dirty = True
+        return v, w
+
+    def _smooth(self, pose, L=0.18, a_lat=0.35):
+        x, y, yaw = pose
+        rem, px, py = L, x, y
+        cx, cy = self.path[-1]
+        for qx, qy in self.path:
+            d = math.hypot(qx - px, qy - py)
+            if d >= rem:
+                cx, cy = px + (qx - px) * rem / d, py + (qy - py) * rem / d
+                break
+            rem -= d
+            px, py = qx, qy
+        dist = math.hypot(cx - x, cy - y)
+        if dist < 0.02:
+            return None
+        alpha = wrap(math.atan2(cy - y, cx - x) - yaw)
+        if abs(alpha) > 1.1:
+            return None
+        k = 2.0 * math.sin(alpha) / max(dist, 0.08)
+        v = self.v_max if abs(k) < 1e-3 else min(self.v_max, math.sqrt(a_lat / abs(k)))
+        v = max(0.05, v)
+        w = v * k
+        if abs(w) > self.w_max:
+            w = math.copysign(self.w_max, w)
+            v = max(0.04, self.w_max / abs(k))
+        if not self._arc_safe(pose, v, w, horizon=0.6, n=12):
+            return None
         return v, w
 
     def _arc_safe(self, pose, v, w, horizon=0.5, n=10):
@@ -346,19 +612,65 @@ class Mission:
             x += v * math.cos(yaw) * dt
             y += v * math.sin(yaw) * dt
             yaw += w * dt
-            if not self.f.hard_ok(x, y):
+            if not self.f.pose_ok(x, y, yaw):
                 return False
         return True
+
+    def _pivot(self, pose, err):
+        """Turn on the spot toward err. The direction is checked over its whole
+        sweep (IR sensors must stay off the lines) and then kept until the turn
+        is done, so the robot never flip-flops. If neither direction is clear,
+        fall back to the best safe forward arc (no reversing: Guard)."""
+        x, y, yaw = pose
+        pref = 1 if err >= 0 else -1
+        d = getattr(self, "pivot_dir", None)
+        order = (d, -d) if d else (pref, -pref)
+        for sgn in order:
+            span = abs(err) if sgn == pref else 2 * math.pi - abs(err)
+            n = int(span / 0.1) + 1
+            if all(self.f.pose_ok(x, y, yaw + sgn * 0.1 * k) for k in range(n + 1)):
+                self.pivot_dir = sgn
+                return 0.0, sgn * self.w_max * 0.95
+        self.pivot_dir = None
+        return self._best_arc(pose)
+
+    def _best_arc(self, pose):
+        """Small dynamic-window search over forward arcs that stay legal."""
+        x, y, yaw = pose
+        gx, gy = self.path[0] if self.path else (self.target.x, self.target.y)
+        best, bs = (0.0, 0.0), -1e9
+        for v in (0.04, 0.08, 0.12):
+            for wf in (-1.0, -0.6, -0.3, 0.0, 0.3, 0.6, 1.0):
+                w = wf * self.w_max
+                if not self._arc_safe(pose, v, w, horizon=0.8, n=16):
+                    continue
+                t = 0.8
+                if abs(w) > 1e-6:
+                    nx = x + v / w * (math.sin(yaw + w * t) - math.sin(yaw))
+                    ny = y - v / w * (math.cos(yaw + w * t) - math.cos(yaw))
+                else:
+                    nx, ny = x + v * t * math.cos(yaw), y + v * t * math.sin(yaw)
+                nyaw = yaw + w * t
+                err = abs(wrap(math.atan2(gy - ny, gx - nx) - nyaw))
+                sc = -err - 1.5 * math.hypot(gx - nx, gy - ny) + 2.0 * min(0.1, self.f.clearance(nx, ny))
+                if self.f.ir_safe:
+                    sc += 6.0 * min(0.05, self.f.pivot_clearance(nx, ny))
+                if sc > bs:
+                    best, bs = (v, w), sc
+        return best
 
     def _stuck(self, now, pose):
         h = [e for e in self.hist if now - e[0] <= self.stuck_time]
         self.hist = h
         if not h or now - h[0][0] < self.stuck_time * 0.95:
             return False
-        if min(abs(e[3]) for e in h) < 0.05:
-            return False
         moved = max(math.hypot(e[1] - pose[0], e[2] - pose[1]) for e in h)
-        return moved < 0.03
+        if moved >= 0.03:
+            return False
+        # pivoting on purpose is fine; dithering in place is not
+        yaws = [e[4] for e in h]
+        net = abs(wrap(yaws[-1] - yaws[0]))
+        return net < 1.0 or max(abs(e[3]) for e in h) > 0.05
 
     def status(self, now=None):
         d = self.sb.summary()

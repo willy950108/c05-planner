@@ -1,27 +1,33 @@
-"""ROS2 wrapper. All topic names are parameters so it can be wired to the
-team's existing pipeline without touching their nodes.
+"""ROS2 wrapper wired to the team's existing robot stack (see
+robot-code-analysis.md, 2026-12-09). Runs INSTEAD of their c05_motion node;
+camera, YOLO vision, IR node, Guard and the TurtleBot base stay as they are.
 
-ASSUMED interfaces (to be confirmed against the team's code):
-  pose      nav_msgs/Odometry   (field frame if pose_in_field, else odom frame
-                                 whose origin is the start pose)
-  detections std_msgs/String    JSON list [{"color":"blue|red|yellow|green|fallen",
-                                 "x":m,"y":m}] in field frame (or base frame, see
-                                 detections_frame)
-  cmd_vel   geometry_msgs/Twist
-  start     std_msgs/Empty      (start button -> motion begins)
-  restart   std_msgs/String     "left" | "right" [+ ",reset"] (second attempt)
-  status    std_msgs/String     JSON scoreboard, 5 Hz
+  in   /odom                    nav_msgs/Odometry  (anchored to the start pose)
+  in   /c05/observations        std_msgs/String  [stamp, [[color, fwd_m, left_m], ...]]
+                                (relative to the wheel axle, +x forward, +y left)
+  in   /c05/v5/guard            std_msgs/String  Guard status (watch boundary_latched)
+  out  /c05/v5/cmd_vel          geometry_msgs/TwistStamped (base_link, fresh stamp,
+                                0 <= v <= v_max, |w| <= w_max) -> Guard -> /cmd_vel
+  out  /c05/v5/yellow_passage   std_msgs/String  [t, zone]  before driving into a diamond
+  out  /c05/planner_status      std_msgs/String  JSON scoreboard, route, bottles (5 Hz)
+  srv  /c05/start, /c05/stop    std_srvs/Trigger
+  in   /c05/restart             std_msgs/String  "" (= other start zone) | "left" | "right" [",reset"]
+Never publishes /cmd_vel itself (only the Guard may).
 """
+import bisect
 import json
 import math
+import os
 import threading
 
 import rclpy
 from rclpy.node import Node
 from rclpy.executors import MultiThreadedExecutor
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Empty, String
+from std_msgs.msg import String, UInt8MultiArray
+from sensor_msgs.msg import Image
+from std_srvs.srv import Trigger
 
 from .field import Field
 from .mission import Mission
@@ -31,6 +37,10 @@ def yaw_of(q):
     return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
 
 
+def wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
 class C05Planner(Node):
     def __init__(self):
         super().__init__("c05_planner")
@@ -38,117 +48,321 @@ class C05Planner(Node):
         p("mode", "auto")                       # auto | explore | prior
         p("prior_file", "~/c05/bottles_prior.json")
         p("start", "left")                      # left | right
-        p("field_file", "")
+        p("field_file", "")                     # ours or the team's c05/field.json
         p("run_time", 60.0)
-        p("v_max", 0.21)
-        p("w_max", 2.0)
+        p("v_max", 0.18)                        # Guard speed cap
+        p("w_max", 0.42)                        # Guard pivot cap (rad/s)
+        p("forward_only", True)                 # Guard rejects linear.x < 0
+        p("ir_safe", True)                      # Guard latches on any inner-line IR hit
+        p("camera_x", 0.027)                    # camera_mount_m_deg x
         p("pose_topic", "/odom")
-        p("pose_in_field", False)
-        p("detections_topic", "/c05/detections")
-        p("detections_frame", "field")          # field | base
-        p("cmd_vel_topic", "/cmd_vel")
-        p("start_topic", "/c05/start")
+        p("observations_topic", "/c05/observations")
+        p("cmd_topic", "/c05/v5/cmd_vel")
+        p("cmd_stamped", True)
+        p("guard_topic", "/c05/v5/guard")
+        p("yellow_topic", "/c05/v5/yellow_passage")
+        p("status_topic", "/c05/planner_status")
+        p("start_service", "/c05/start")
+        p("stop_service", "/c05/stop")
         p("restart_topic", "/c05/restart")
-        p("status_topic", "/c05/status")
+        p("ir_topic", "/c05/ir_sensors")        # [FL, FR, RL, RR], 1 = black
+        p("ir_correct", True)                   # use IR line hits to correct the pose
+        p("udp_port", 47805)                    # local control for the GPIO button (0 = off)
+        p("line_correct", True)                 # camera black-line localisation
+        p("color_topic", "/camera/camera/color/image_raw")
+        p("depth_topic", "/camera/camera/aligned_depth_to_color/image_raw")
+        p("line_rate", 5.0)
+        p("line_calib_file", "~/c05/line_calib.json")
         g = lambda n: self.get_parameter(n).value
-        import os
-        field = Field.from_json(g("field_file")) if g("field_file") else Field()
+        kw = {"ir_safe": g("ir_safe")}
+        field = Field.from_json(g("field_file"), **kw) if g("field_file") else Field(**kw)
+        self.v_max, self.w_max = g("v_max"), g("w_max")
+        self.forward_only = g("forward_only")
         self.m = Mission(field=field, start=g("start"),
                          prior_file=os.path.expanduser(g("prior_file")),
                          mode=g("mode"), run_time=g("run_time"),
-                         v_max=g("v_max"), w_max=g("w_max"),
+                         v_max=self.v_max, w_max=self.w_max,
+                         forward_only=self.forward_only, cam_offset=g("camera_x"),
                          log=lambda s: self.get_logger().info(s))
-        self.pose_in_field = g("pose_in_field")
-        self.det_frame = g("detections_frame")
         self.lock = threading.Lock()
         self.odom = None
-        self.odom_origin = None      # odom pose at start/restart
+        self.odom_origin = None
+        self.hist_t, self.hist_p = [], []       # field-pose history for image-time lookup
         self.dets = []
-        self.cmd_pub = self.create_publisher(Twist, g("cmd_vel_topic"), 10)
+        self.guard = {}
+        self.yellow_sent = {}
+        self.stamped = g("cmd_stamped")
+        self.cmd_pub = self.create_publisher(TwistStamped if self.stamped else Twist, g("cmd_topic"), 10)
         self.status_pub = self.create_publisher(String, g("status_topic"), 10)
-        self.create_subscription(Odometry, g("pose_topic"), self.on_pose, 20)
-        self.create_subscription(String, g("detections_topic"), self.on_dets, 10)
-        self.create_subscription(Empty, g("start_topic"), self.on_start, 1)
+        self.yellow_pub = self.create_publisher(String, g("yellow_topic"), 10)
+        self.create_subscription(Odometry, g("pose_topic"), self.on_odom, 50)
+        self.create_subscription(String, g("observations_topic"), self.on_obs, 10)
+        self.create_subscription(String, g("guard_topic"), self.on_guard, 10)
         self.create_subscription(String, g("restart_topic"), self.on_restart, 1)
-        # bring-up phase: read the photo file and pre-compute the route NOW,
-        # so pressing start costs no time.
+        self.ir_correct = g("ir_correct")
+        self.create_subscription(UInt8MultiArray, g("ir_topic"), self.on_ir, 50)
+        self.create_service(Trigger, g("start_service"), self.srv_start)
+        self.create_service(Trigger, g("stop_service"), self.srv_stop)
+        # bring-up: read the photo file and pre-compute the route before the start
         self.m.prestart()
         self.create_timer(0.05, self.tick)
         self.create_timer(0.2, self.pub_status)
+        # camera line correction
+        self.line_on = g("line_correct")
+        self.calib_file = os.path.expanduser(g("line_calib_file"))
+        self.bias = (0.0, 0.0, 0.0)
+        try:
+            self.bias = tuple(json.load(open(self.calib_file))["bias"])
+            self.get_logger().info("line calibration loaded: %s" % (self.bias,))
+        except (OSError, ValueError, KeyError):
+            self.get_logger().warn("no line calibration file (%s): using zero bias" % self.calib_file)
+        self.gcam = None
+        self.depth = None
+        self.last_line = 0.0
+        self.line_period = 1.0 / max(0.5, g("line_rate"))
+        self.calib_frames = None
+        self.create_subscription(Image, g("color_topic"), self.on_color, 2)
+        self.create_subscription(Image, g("depth_topic"), self.on_depth, 2)
+        self.create_service(Trigger, "/c05/calibrate_lines", self.srv_calib)
+        if g("udp_port"):
+            threading.Thread(target=self.udp_loop, args=(g("udp_port"),), daemon=True).start()
+
+    def udp_loop(self, port):
+        """Tiny local control channel so a GPIO button script on the host can
+        start/restart/stop without the slow ros2 CLI. Only binds 127.0.0.1."""
+        import socket
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sk.bind(("127.0.0.1", port))
+        while rclpy.ok():
+            data, addr = sk.recvfrom(256)
+            cmd = data.decode(errors="ignore").strip().split()
+            reply = {}
+            if cmd and cmd[0] == "start":
+                r = self.srv_start(None, Trigger.Response())
+                reply = {"ok": r.success, "msg": r.message}
+            elif cmd and cmd[0] == "calibrate":
+                r = self.srv_calib(None, Trigger.Response())
+                reply = {"ok": r.success, "msg": r.message}
+            elif cmd and cmd[0] == "restart":
+                self.on_restart(String(data=",".join(cmd[1:]) or ""))
+                reply = {"ok": True}
+            elif cmd and cmd[0] == "stop":
+                self.srv_stop(None, Trigger.Response())
+                reply = {"ok": True}
+            with self.lock:
+                reply.update({"state": self.m.state, "mode": self.m.mode,
+                              "score": self.m.sb.attempt_score(),
+                              "odom": self.odom is not None})
+            sk.sendto(json.dumps(reply).encode(), addr)
+
+    def on_depth(self, msg):
+        import numpy as np
+        if msg.encoding in ("16UC1", "mono16"):
+            self.depth = np.frombuffer(msg.data, np.uint16).reshape(msg.height, msg.width) * 0.001
+
+    def on_color(self, msg):
+        if not (self.line_on or self.calib_frames is not None):
+            return
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if t - self.last_line < self.line_period:
+            return
+        self.last_line = t
+        import numpy as np
+        from .line_detect import GroundCamera, detect_line_points, apply_bias
+        if self.gcam is None:
+            self.gcam = GroundCamera(w=msg.width, h=msg.height)
+        img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.width, -1)[..., :3]
+        if msg.encoding.lower().startswith("rgb"):
+            img = img[..., ::-1]
+        d = self.depth if (self.depth is not None and self.depth.shape[:2] == img.shape[:2]) else None
+        P = detect_line_points(np.ascontiguousarray(img), self.gcam, depth_m=d)
+        if self.calib_frames is not None:
+            self.calib_frames.append(P)
+            return
+        P = apply_bias(P, self.bias)
+        with self.lock:
+            pose = self.pose_at(t)
+            if self.m.state == "running" and pose is not None and len(P):
+                # pose_at() is the raw odometry pose at image time
+                self.m.line_update([tuple(p) for p in P], pose)
+
+    def srv_calib(self, req, resp):
+        """Robot standing still at the precisely placed start pose: collect
+        ~3 s of frames and fit the camera-mount bias, save it."""
+        import time
+        from .line_detect import fit_bias
+        if self.m.state != "armed":
+            resp.success, resp.message = False, "only while armed (before start)"
+            return resp
+        self.calib_frames = []
+        time.sleep(3.0)
+        frames, self.calib_frames = self.calib_frames, None
+        bias, res = fit_bias(frames, self.m.start_pose, self.m.f)
+        if res is None:
+            resp.success, resp.message = False, "no lines seen"
+            return resp
+        self.bias = bias
+        os.makedirs(os.path.dirname(self.calib_file), exist_ok=True)
+        json.dump({"bias": bias, "residual_m": res, "start": self.m.start_name,
+                   "frames": len(frames)}, open(self.calib_file, "w"))
+        resp.success = True
+        resp.message = "bias dx=%.3f dy=%.3f dyaw=%.2fdeg residual %.1f cm (saved)" % (
+            bias[0], bias[1], math.degrees(bias[2]), res * 100)
+        return resp
+
+    def on_ir(self, msg):
+        if not self.ir_correct:
+            return
+        with self.lock:
+            if self.m.state == "running" and self.odom is not None:
+                raw = self.field_pose()
+                self.m.ir_update([b == 1 for b in msg.data[:4]], raw)
 
     def now(self):
         return self.get_clock().now().nanoseconds * 1e-9
 
-    def on_pose(self, msg):
+    # ---------------- pose ----------------
+    def on_odom(self, msg):
         p = msg.pose.pose
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         with self.lock:
             self.odom = (p.position.x, p.position.y, yaw_of(p.orientation))
+            if self.odom_origin is None:
+                self.odom_origin = self.odom
+            fp = self.field_pose()
+            self.hist_t.append(t)
+            self.hist_p.append(fp)
+            if len(self.hist_t) > 400:
+                del self.hist_t[:100], self.hist_p[:100]
 
     def field_pose(self):
-        if self.odom is None:
+        if self.odom is None or self.odom_origin is None:
             return None
-        if self.pose_in_field:
-            return self.odom
         sx, sy, syaw = self.m.start_pose
-        if self.odom_origin is None:
-            self.odom_origin = self.odom
         ox, oy, oyaw = self.odom_origin
         dx, dy = self.odom[0] - ox, self.odom[1] - oy
         c, s = math.cos(-oyaw), math.sin(-oyaw)
-        lx, ly = c * dx - s * dy, s * dx + c * dy           # in start frame
+        lx, ly = c * dx - s * dy, s * dx + c * dy
         c, s = math.cos(syaw), math.sin(syaw)
-        return (sx + c * lx - s * ly, sy + s * lx + c * ly, syaw + (self.odom[2] - oyaw))
+        return (sx + c * lx - s * ly, sy + s * lx + c * ly, wrap(syaw + self.odom[2] - oyaw))
 
-    def on_dets(self, msg):
+    def pose_at(self, t):
+        if not self.hist_t:
+            return None
+        i = bisect.bisect_left(self.hist_t, t)
+        if i <= 0:
+            return self.hist_p[0]
+        if i >= len(self.hist_t):
+            return self.hist_p[-1]
+        t0, t1 = self.hist_t[i - 1], self.hist_t[i]
+        a = 0.0 if t1 == t0 else (t - t0) / (t1 - t0)
+        p0, p1 = self.hist_p[i - 1], self.hist_p[i]
+        return (p0[0] + a * (p1[0] - p0[0]), p0[1] + a * (p1[1] - p0[1]),
+                p0[2] + a * wrap(p1[2] - p0[2]))
+
+    # ---------------- inputs ----------------
+    def on_obs(self, msg):
         try:
-            d = json.loads(msg.data)
-        except ValueError:
+            stamp, items = json.loads(msg.data)
+        except (ValueError, TypeError):
             return
         with self.lock:
-            self.dets.extend(d if isinstance(d, list) else d.get("detections", []))
+            pose = self.pose_at(float(stamp))
+            if pose is None:
+                return
+            pose = self.m.corrected(pose)          # include the line correction
+            c, s = math.cos(pose[2]), math.sin(pose[2])
+            for it in items:
+                color, fwd, left = str(it[0]).lower(), float(it[1]), float(it[2])
+                color = {"fallen_bottle": "fallen"}.get(color, color.split("_")[0])
+                if color not in ("blue", "red", "yellow", "green", "fallen"):
+                    continue
+                self.dets.append({"color": color, "x": pose[0] + c * fwd - s * left,
+                                  "y": pose[1] + s * fwd + c * left})
 
-    def on_start(self, _):
+    def on_guard(self, msg):
+        try:
+            self.guard = json.loads(msg.data)
+        except ValueError:
+            return
+        if self.guard.get("boundary_latched") and self.m.state == "running":
+            self.get_logger().error("Guard latched (IR on a line) -> run over; use /c05/restart")
+
+    def srv_start(self, req, resp):
         with self.lock:
-            if self.m.state == "armed":
-                self.odom_origin = self.odom
-                self.m.run_start(self.now())
+            if self.m.state != "armed":
+                resp.success, resp.message = False, "state is %s" % self.m.state
+                return resp
+            self.odom_origin = self.odom
+            self.hist_t, self.hist_p = [], []
+            self.m.run_start(self.now())
+        resp.success, resp.message = True, "running, mode %s" % self.m.mode
+        return resp
+
+    def srv_stop(self, req, resp):
+        with self.lock:
+            self.m.state = "stopped"
+        resp.success, resp.message = True, "stopped"
+        return resp
 
     def on_restart(self, msg):
         parts = [x.strip() for x in msg.data.split(",")]
         start = parts[0] if parts and parts[0] in ("left", "right") else None
         with self.lock:
-            self.odom_origin = self.odom          # robot was put back in the zone
+            self.odom_origin = self.odom      # robot was put back in the start zone
+            self.hist_t, self.hist_p = [], []
             self.m.restart(self.now(), start=start, bottles_reset="reset" in parts)
 
+    # ---------------- control ----------------
     def tick(self):
-        tw = Twist()
+        v = w = 0.0
         with self.lock:
             pose = self.field_pose()
             dets, self.dets = self.dets, []
             if self.m.state == "running" and pose is not None:
-                if self.det_frame == "base":
-                    c, s = math.cos(pose[2]), math.sin(pose[2])
-                    dets = [dict(d, x=pose[0] + c * d["x"] - s * d["y"],
-                                 y=pose[1] + s * d["x"] + c * d["y"]) for d in dets]
                 v, w = self.m.step(self.now(), pose, dets)
-                tw.linear.x, tw.angular.z = float(v), float(w)
-        # before the whistle and after the end this is always zero
-        self.cmd_pub.publish(tw)
+                self.announce_yellow(pose)
+        if self.forward_only:
+            v = max(0.0, v)
+        v = min(self.v_max, v)
+        w = max(-self.w_max, min(self.w_max, w))
+        if self.stamped:
+            msg = TwistStamped()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = "base_link"
+            msg.twist.linear.x, msg.twist.angular.z = float(v), float(w)
+        else:
+            msg = Twist()
+            msg.linear.x, msg.angular.z = float(v), float(w)
+        self.cmd_pub.publish(msg)     # zero before the start and after the end
+
+    def announce_yellow(self, pose):
+        """Tell the Guard we are about to cross a diamond outline on purpose.
+        ASSUMPTION: same [t, zone] message c05_motion sends; zone 0 = bottom
+        diamond, 1 = top. Verify against the scoped Guard before Saturday."""
+        t = self.m.target
+        if t is None or t.kind != "bottle" or t.color != "yellow":
+            return
+        for zone, (dx, dy) in enumerate(sorted(self.m.f.diamonds, key=lambda d: d[1])):
+            if math.hypot(dx - pose[0], dy - pose[1]) < 0.45 and \
+                    self.now() - self.yellow_sent.get(zone, -9) > 1.0:
+                self.yellow_sent[zone] = self.now()
+                self.yellow_pub.publish(String(data=json.dumps([self.now(), zone])))
 
     def pub_status(self):
         with self.lock:
             st = self.m.status(self.now())
+            st["guard_latched"] = bool(self.guard.get("boundary_latched"))
         self.status_pub.publish(String(data=json.dumps(st, ensure_ascii=False)))
 
 
 def main():
     rclpy.init()
     n = C05Planner()
-    ex = MultiThreadedExecutor(num_threads=2)
+    ex = MultiThreadedExecutor(num_threads=4)
     ex.add_node(n)
     try:
         ex.spin()
     finally:
-        n.cmd_pub.publish(Twist())
         n.destroy_node()
         rclpy.shutdown()

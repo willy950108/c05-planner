@@ -83,10 +83,41 @@ def footprint_corners(x, y, yaw, fp):
     return pts
 
 
+# IR sensor positions relative to the wheel axle (forward, left), measured by
+# the team 2026-12-06 (ir_layout_measured.json). Their Guard latches a
+# permanent stop when any of these reads black on an inner line.
+IR_POINTS = ((0.05, 0.04), (0.05, -0.04), (-0.105, 0.035), (-0.11, -0.03))
+
+
+def convert_team_field(d):
+    """Team c05/field.json (meters, walls + gate_walls) -> our cfg."""
+    segs = {}
+    for i, w in enumerate(d.get("walls", [])):
+        segs["W%d" % i] = list(w)
+    for i, w in enumerate(d.get("gate_walls", [])):
+        segs["G%d" % i] = list(w)
+    zones = []
+    for i, g in enumerate(d.get("gates", [])):
+        mx, my = g["mouth"]
+        h = g["heading_deg"]
+        back = -0.12 if h < 0 else 0.12
+        zones.append({"name": "Z%d" % i, "bounds": g["bounds"], "view": [mx, my - back, h]})
+    cfg = dict(DEFAULT_FIELD)
+    cfg.update({"width": d["width"], "height": d["height"],
+                "line_half_width": d.get("black_line_width", 0.02) / 2,
+                "segments": segs, "circle": d["circle"], "diamonds": d["diamonds"],
+                "diamond_half_diagonal": d.get("diamond_half_diagonal", 0.15),
+                "zones": zones or DEFAULT_FIELD["zones"]})
+    st = d.get("starts")
+    if st:
+        cfg["starts"] = st
+    return cfg
+
+
 class Field:
     def __init__(self, cfg=None, footprint=(0.11, 0.13, 0.11),
-                 seg_margin=0.045, border_margin=0.04, circle_margin=0.04,
-                 circle_mode="line"):
+                 seg_margin=0.07, border_margin=0.05, circle_margin=0.04,
+                 circle_mode="line", ir_safe=False, ir_points=IR_POINTS):
         cfg = dict(DEFAULT_FIELD if cfg is None else cfg)
         self.cfg = cfg
         self.W = cfg["width"]
@@ -104,11 +135,89 @@ class Field:
         self.border_margin = border_margin
         self.circle_margin = circle_margin
         self.circle_mode = circle_mode
+        self.ir_safe = ir_safe
+        self.ir_points = ir_points
+        if ir_safe:  # keep the center further away so pivots do not sweep IR over a line
+            self.seg_margin = max(seg_margin, 0.07)
 
     @classmethod
     def from_json(cls, path, **kw):
         with open(path) as f:
-            return cls(json.load(f), **kw)
+            d = json.load(f)
+        if "walls" in d and "segments" not in d:
+            d = convert_team_field(d)
+        return cls(d, **kw)
+
+    def ir_ok(self, x, y, yaw, slack=0.012, allow_diamond=True):
+        """True if no IR sensor would read black (inner lines, circle, frame;
+        diamonds count only when allow_diamond is False)."""
+        if not self.ir_safe:
+            return True
+        c, s = math.cos(yaw), math.sin(yaw)
+        for fx, ly in self.ir_points:
+            px, py = x + c * fx - s * ly, y + s * fx + c * ly
+            if not (0.025 < px < self.W - 0.025 and 0.025 < py < self.H - 0.025):
+                return False
+            for sg in self.segments.values():
+                if seg_point_dist(px, py, *sg) < self.lhw + slack:
+                    return False
+            cx, cy, r = self.circle
+            if abs(math.hypot(px - cx, py - cy) - r) < self.lhw + slack:
+                return False
+            if not allow_diamond:
+                hd = self.cfg.get("diamond_half_diagonal", 0.16)
+                for dx, dy in self.diamonds:
+                    if abs(abs(px - dx) + abs(py - dy) - hd) < (self.lhw + slack) * 1.42:
+                        return False
+        return True
+
+    def nearest_line_point(self, px, py, diamonds=True):
+        """Closest point on any painted black line (walls, circle, diamond
+        outlines, outer frame). Returns (qx, qy, dist)."""
+        best = (px, py, 1e9)
+        lines = list(self.segments.values()) + [
+            (0, self.lhw, self.W, self.lhw), (0, self.H - self.lhw, self.W, self.H - self.lhw),
+            (self.lhw, 0, self.lhw, self.H), (self.W - self.lhw, 0, self.W - self.lhw, self.H)]
+        hd = self.cfg.get("diamond_half_diagonal", 0.16)
+        for dx, dy in (self.diamonds if diamonds else []):
+            v = [(dx, dy + hd), (dx + hd, dy), (dx, dy - hd), (dx - hd, dy)]
+            lines += [(v[i][0], v[i][1], v[(i + 1) % 4][0], v[(i + 1) % 4][1]) for i in range(4)]
+        for x1, y1, x2, y2 in lines:
+            ddx, ddy = x2 - x1, y2 - y1
+            L2 = ddx * ddx + ddy * ddy
+            t = max(0.0, min(1.0, ((px - x1) * ddx + (py - y1) * ddy) / L2))
+            qx, qy = x1 + t * ddx, y1 + t * ddy
+            d = math.hypot(px - qx, py - qy)
+            if d < best[2]:
+                best = (qx, qy, d)
+        cx, cy, r = self.circle
+        dc = math.hypot(px - cx, py - cy)
+        if dc > 1e-6 and abs(dc - r) < best[2]:
+            best = (cx + (px - cx) * r / dc, cy + (py - cy) * r / dc, abs(dc - r))
+        return best
+
+    def ir_black(self, x, y, yaw):
+        """Simulated IR readings at a TRUE pose."""
+        c, s = math.cos(yaw), math.sin(yaw)
+        out = []
+        for fx, ly in self.ir_points:
+            px, py = x + c * fx - s * ly, y + s * fx + c * ly
+            out.append(self.nearest_line_point(px, py)[2] <= self.lhw)
+        return out
+
+    def pivot_clearance(self, x, y, slack=0.012):
+        """>0 if the robot can turn a full circle here with every IR sensor
+        staying off the lines (needed because the Guard cannot reverse)."""
+        r_ir = max(math.hypot(a, b) for a, b in self.ir_points)
+        m = min(x - 0.025, self.W - 0.025 - x, y - 0.025, self.H - 0.025 - y)
+        for sg in self.segments.values():
+            m = min(m, seg_point_dist(x, y, *sg) - self.lhw)
+        cx, cy, r = self.circle
+        m = min(m, abs(math.hypot(x - cx, y - cy) - r) - self.lhw)
+        return m - r_ir - slack
+
+    def pose_ok(self, x, y, yaw, allow_diamond=True):
+        return self.hard_ok(x, y) and self.ir_ok(x, y, yaw, allow_diamond=allow_diamond)
 
     # ---- legality of the robot CENTER (used by the path planner) ----
     def clearance(self, x, y):

@@ -16,6 +16,14 @@ class Grid:
         self.free = [[field.legal((i + 0.5) * res, (j + 0.5) * res)
                       for j in range(self.ny)] for i in range(self.nx)]
         self._cache = {}
+        # IR-safe mode: cells where the robot could not turn round cost more,
+        # so paths stay in open ground and only pass through tight spots.
+        self.w = [[1.0] * self.ny for _ in range(self.nx)]
+        if getattr(field, "ir_safe", False):
+            for i in range(self.nx):
+                for j in range(self.ny):
+                    if self.free[i][j] and field.pivot_clearance((i + 0.5) * res, (j + 0.5) * res) < 0:
+                        self.w[i][j] = 2.5
 
     def cell(self, x, y):
         i = min(self.nx - 1, max(0, int(x / self.res)))
@@ -59,7 +67,7 @@ class Grid:
                 if 0 <= a < nx and 0 <= b < ny and free[a][b]:
                     if di and dj and not (free[i + di][j] and free[i][j + dj]):
                         continue
-                    nd = d + w
+                    nd = d + w * 0.5 * (self.w[i][j] + self.w[a][b])
                     if nd < dist[a][b]:
                         dist[a][b] = nd
                         par[a][b] = (i, j)
@@ -110,9 +118,12 @@ class Grid:
             return pts
         out = [pts[0]]
         i = 0
+        ir = getattr(self.f, "ir_safe", False)
         while i < len(pts) - 1:
             j = len(pts) - 1
-            while j > i + 1 and not self.f.segment_legal(pts[i], pts[j]):
+            while j > i + 1 and (not self.f.segment_legal(pts[i], pts[j]) or
+                                 (ir and j < len(pts) - 1 and
+                                  self.f.pivot_clearance(*pts[j]) < 0)):
                 j -= 1
             out.append(pts[j])
             i = j

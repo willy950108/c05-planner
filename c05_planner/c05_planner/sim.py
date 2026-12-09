@@ -25,12 +25,16 @@ def point_in_rect(px, py, x, y, yaw, fp, pad):
 
 class Sim:
     def __init__(self, bottles, field=None, seed=0, det_p=0.85, noise=0.02,
-                 knock_p=0.92, odom_noise=0.0):
+                 knock_p=0.92, odom_noise=0.0, ir_mode="off", line_corr=False,
+                 cam_bias=(0.0, 0.0, 0.0)):
         self.f = field or Field()
         self.rng = random.Random(seed)
         self.bottles = [SimBottle(*b) for b in bottles]
         self.det_p, self.noise, self.knock_p = det_p, noise, knock_p
-        self.odom_noise = odom_noise
+        self.odom_noise = odom_noise   # 1.0 = realistic TB3 drift (see run())
+        self.ir_mode = ir_mode         # off | latch | correct
+        self.line_corr = line_corr     # camera black-line localisation
+        self.cam_bias = cam_bias       # residual calibration error (dx, dy, dyaw)
 
     def detect(self, pose, cam):
         out = []
@@ -44,6 +48,58 @@ class Sim:
             out.append({"color": "fallen" if b.fallen else b.color,
                         "x": b.x + self.rng.gauss(0, sd), "y": b.y + self.rng.gauss(0, sd)})
         return out
+
+    def line_points(self, pose, cam, step=0.03, noise=0.01, outlier=0.15):
+        """What the line detector would return: points on painted lines inside
+        the reliable view (robot frame), with noise, a calibration bias and
+        some outliers (shadows, logo, bottle edges)."""
+        x, y, yaw = pose
+        f = self.f
+        segs = list(f.segments.values()) + [(0, f.lhw, f.W, f.lhw), (0, f.H - f.lhw, f.W, f.H - f.lhw),
+                                            (f.lhw, 0, f.lhw, f.H), (f.W - f.lhw, 0, f.W - f.lhw, f.H)]
+        hd = f.cfg.get("diamond_half_diagonal", 0.16)
+        for dx, dy in f.diamonds:   # the detector also sees diamonds (matcher must ignore)
+            v = [(dx, dy + hd), (dx + hd, dy), (dx, dy - hd), (dx - hd, dy)]
+            segs += [(v[i][0], v[i][1], v[(i + 1) % 4][0], v[(i + 1) % 4][1]) for i in range(4)]
+        world = []
+        for x1, y1, x2, y2 in segs:
+            n = max(1, int(math.hypot(x2 - x1, y2 - y1) / step))
+            for k in range(n + 1):
+                px, py = x1 + (x2 - x1) * k / n, y1 + (y2 - y1) * k / n
+                if cam.reliable(pose, px, py):
+                    world.append((px, py))
+        cx, cy, r = f.circle
+        for k in range(int(2 * math.pi * r / step)):
+            a = k * step / r
+            px, py = cx + r * math.cos(a), cy + r * math.sin(a)
+            if cam.reliable(pose, px, py):
+                world.append((px, py))
+        c, s = math.cos(yaw), math.sin(yaw)
+        bdx, bdy, bth = self.cam_bias
+        cb, sb = math.cos(bth), math.sin(bth)
+        out = []
+        for px, py in world:
+            fx = c * (px - x) + s * (py - y) + self.rng.gauss(0, noise)
+            ly = -s * (px - x) + c * (py - y) + self.rng.gauss(0, noise)
+            out.append((cb * fx - sb * ly + bdx, sb * fx + cb * ly + bdy))
+        for _ in range(int(len(out) * outlier) + (2 if self.rng.random() < 0.3 else 0)):
+            r_ = self.rng.uniform(0.4, 0.9)
+            a = self.rng.uniform(-0.5, 0.5)
+            out.append((r_ * math.cos(a), r_ * math.sin(a)))
+        if len(out) > 150:
+            out = self.rng.sample(out, 150)
+        return out
+
+    def _inner_hit(self, x, y, yaw, i):
+        """Guard latches on inner lines; diamonds are allowed (yellow passage)."""
+        fx, ly = self.f.ir_points[i]
+        c, s = math.cos(yaw), math.sin(yaw)
+        px, py = x + c * fx - s * ly, y + s * fx + c * ly
+        hd = self.f.cfg.get("diamond_half_diagonal", 0.16)
+        for dx, dy in self.f.diamonds:
+            if abs(px - dx) + abs(py - dy) < hd + 0.03:
+                return False
+        return True
 
     def score(self):
         s = sum(RULES["values"][b.color] for b in self.bottles if b.fallen)
@@ -60,17 +116,45 @@ class Sim:
         out = None
         trace = []
         last_move_t, last_xy = 0.0, (x, y)
+        # believed (odometry) pose drifts away from the true pose
+        bx, by, byaw = x, y, yaw
+        es = self.rng.gauss(0, 0.02 * self.odom_noise)     # wheel-scale error
+        ew = self.rng.gauss(0, 0.015 * self.odom_noise)    # yaw-rate scale error (IMU fused)
+        wb = self.rng.gauss(0, 0.003 * self.odom_noise)    # yaw bias rad/s
         while mission.state == "running":
             pose = (x, y, yaw)
-            dets = self.detect(pose, mission.cam) if int(t / dt) % 2 == 0 else []
-            v, w = mission.step(t, pose, dets)
+            dets_true = self.detect(pose, mission.cam) if int(t / dt) % 2 == 0 else []
+            # detections are measured relative to the robot, so they inherit the pose error
+            dets = []
+            for d in dets_true:
+                c, s_ = math.cos(yaw), math.sin(yaw)
+                fx = c * (d["x"] - x) + s_ * (d["y"] - y)
+                ly = -s_ * (d["x"] - x) + c * (d["y"] - y)
+                cb, sb = math.cos(byaw), math.sin(byaw)
+                dets.append({"color": d["color"], "x": bx + cb * fx - sb * ly, "y": by + sb * fx + cb * ly})
+            if self.line_corr and int(t / dt) % 4 == 0:      # 5 Hz
+                mission.line_update(self.line_points((x, y, yaw), mission.cam), (bx, by, byaw))
+            if self.ir_mode == "correct":
+                mission.ir_update(self.f.ir_black(x, y, yaw), (bx, by, byaw))
+            v, w = mission.step(t, (bx, by, byaw), dets)
             # simple acceleration limits
             v_cur += max(-0.5 * dt * 4, min(0.5 * dt * 4, v - v_cur))
             w_cur += max(-6 * dt, min(6 * dt, w - w_cur))
             nx = x + v_cur * math.cos(yaw) * dt
             ny = y + v_cur * math.sin(yaw) * dt
             nyaw = yaw + w_cur * dt
+            bv = v_cur * (1 + es) + self.rng.gauss(0, 0.003 * self.odom_noise)
+            bw = w_cur * (1 + ew) + wb
+            bx += bv * math.cos(byaw) * dt
+            by += bv * math.sin(byaw) * dt
+            byaw += bw * dt
             reason = self.f.footprint_out(nx, ny, nyaw, prev_center=(x, y))
+            if not reason and self.ir_mode == "latch" and any(
+                    b for i, b in enumerate(self.f.ir_black(nx, ny, nyaw))
+                    if self._inner_hit(nx, ny, nyaw, i)):
+                reason = "IR latch (Guard stops the run)"
+            if not reason and v_cur < -1e-3 and mission.forward_only:
+                reason = "reverse command rejected"
             x, y, yaw = nx, ny, nyaw
             if reason:
                 out = reason
@@ -92,6 +176,9 @@ class Sim:
             if t > mission.run_time + 1:
                 break
         return {"score": self.score(), "believed": mission.sb.score(), "out": out,
+                "drift_cm": round(100 * math.hypot(bx + mission.corr[0] - x, by + mission.corr[1] - y), 1),
+                "line_fixes": mission.line_fixes,
+                "ir_fixes": mission.ir_fixes,
                 "fallen": sum(b.fallen for b in self.bottles), "mode": mission.mode,
                 "trace": trace, "t": round(t, 1)}
 

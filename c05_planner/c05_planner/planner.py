@@ -163,6 +163,28 @@ class Planner:
         while self.lap_pos < len(self.lap) and self.lap[self.lap_pos][3]:
             self.lap_pos += 1
 
+    def _straight_out(self, b):
+        """True if after hitting b the robot can keep driving straight to a
+        spot where it can turn (approach from the freest side)."""
+        for k in range(16):
+            a = k * math.pi / 8
+            ok = True
+            for d in [i * 0.03 for i in range(1, 12)]:
+                x, y = b.x + d * math.cos(a), b.y + d * math.sin(a)
+                if not self.f.pose_ok(x, y, a):
+                    ok = False
+                    break
+                if self.f.pivot_clearance(x, y) > 0:
+                    break
+            else:
+                ok = False
+            if ok:
+                # and the opposite side must be reachable for the approach
+                bx, by = b.x - 0.15 * math.cos(a), b.y - 0.15 * math.sin(a)
+                if self.f.legal(bx, by):
+                    return True
+        return False
+
     def explore_nodes(self, pose, k=2):
         unseen_bottles = self.sb.unseen_count()
         total_unseen = self.cov.total_unseen()
@@ -259,6 +281,9 @@ class Planner:
         for b in self.sb.targets():
             if b.attempts >= self.max_attempts:
                 continue
+            if self.f.ir_safe and self.f.pivot_clearance(b.x, b.y) < 0 \
+                    and not self._straight_out(b):
+                continue   # could hit it but not turn round afterwards (no reversing)
             val = self.bottle_value(b)
             if b.color == "yellow":
                 val += self.yellow_bonus     # team rule: both yellows always in the plan

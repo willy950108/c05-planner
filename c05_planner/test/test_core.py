@@ -84,7 +84,27 @@ def test_restart_keeps_map_and_skips_fallen():
     m.run_start(0.0)
     b = m.sb.add_prior("blue", 1.0, 1.0, 1.0, "photo")
     b.state = "fallen"
-    m.restart(20.0, start="left")
+    m.restart(20.0)              # default: the other start zone
+    assert m.start_name == "left"
     assert b.state == "fallen" and getattr(b, "counted_before", False)
     assert abs(m.time_left(20.0) - 40.0) < 1e-6
     assert m.sb.attempt_score() == 0
+
+
+def test_guard_mode_forward_only_no_ir_latch():
+    f = Field(ir_safe=True)
+    m = Mission(field=f, start="right", mode="explore", run_time=25.0, v_max=0.18,
+                w_max=0.42, forward_only=True, cam_offset=0.027, log=lambda s: None)
+    r = Sim(practice_layout(), field=f, seed=3).run(m)
+    assert r["out"] is None, r["out"]
+
+
+def test_team_field_json_converts():
+    d = {"width": 3.6, "height": 2.0, "black_line_width": 0.02, "circle": [1.8, 1.0, 0.3],
+         "walls": [[0.3, 1.5, 0.3, 2.0]], "gate_walls": [[0.5, 0, 0.5, 0.5]],
+         "gates": [{"mouth": [0.27, 0.5], "heading_deg": -90, "bounds": [0, 0, 0.5, 0.5]}],
+         "diamonds": [[1.8, 0.18], [1.8, 1.82]], "starts": {"right": [3.35, 0.16, 180]}}
+    p = os.path.join(tempfile.mkdtemp(), "f.json")
+    json.dump(d, open(p, "w"))
+    f = Field.from_json(p)
+    assert not f.legal(0.30, 1.70) and f.legal(1.0, 1.0)

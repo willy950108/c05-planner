@@ -1,0 +1,13 @@
+[Unit]
+Description=C05 start button and status LED
+After=docker.service
+Wants=docker.service
+
+[Service]
+ExecStart=/usr/bin/python3 /home/tb3aerc/c05/tools/c05_button.py --source power --led act
+Restart=always
+RestartSec=2
+User=root
+
+[Install]
+WantedBy=multi-user.target
