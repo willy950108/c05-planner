@@ -119,3 +119,27 @@ def test_restart_ignored_before_first_start_and_no_reverse():
     for k in range(200):              # static odometry: wheels in the air
         v, w = m.step(k * 0.05, pose, [])
         assert v >= 0.0
+
+
+def test_watchdog_keeps_moving_when_planner_fails():
+    """Planner throwing every tick from t=5 s: the watchdog must keep the robot
+    moving (rules: 10 s still ends the run) without going out."""
+    import random
+    from c05_planner.sim import Sim, practice_layout, perturb
+    from c05_planner.mission import Mission
+    from c05_planner.field import Field
+    f = Field()
+    lay = perturb(practice_layout(), f, random.Random(2))
+    m = Mission(field=f, start="left", mode="explore", log=lambda s: None,
+                v_max=0.22, w_max=1.0, forward_only=True, cam_offset=0.027)
+    core = m._step_core
+
+    def broken(now, p, d):
+        if now > 5:
+            raise RuntimeError("planner bug")
+        return core(now, p, d)
+    m._step_core = broken
+    m.run_time = 30
+    r = Sim(lay, field=f, seed=2).run(m)
+    assert r["out"] is None, r["out"]
+    assert getattr(m, "wd_count", 0) >= 1

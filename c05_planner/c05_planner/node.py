@@ -59,6 +59,7 @@ class C05Planner(Node):
         p("camera_x", 0.027)                    # camera_mount_m_deg x
         p("plan_speed", 0.15)                   # route time estimate: measured mean travel speed
         p("plan_slack", 0.10)                   # keep 10% of the remaining time free
+        p("watchdog_s", 4.0)                    # no 5 cm of travel for this long -> forced escape
         p("pose_topic", "/odom")
         p("observations_topic", "/c05/observations")
         p("cmd_topic", "/c05/v5/cmd_vel")
@@ -87,7 +88,7 @@ class C05Planner(Node):
                          mode=g("mode"), run_time=g("run_time"),
                          v_max=self.v_max, w_max=self.w_max,
                          forward_only=self.forward_only, cam_offset=g("camera_x"),
-                         plan_speed=g("plan_speed"), plan_slack=g("plan_slack"),
+                         plan_speed=g("plan_speed"), plan_slack=g("plan_slack"), wd_time=g("watchdog_s"),
                          log=lambda s: self.get_logger().info(s))
         self.lock = threading.Lock()
         self.odom = None
@@ -346,7 +347,10 @@ class C05Planner(Node):
             dets, self.dets = self.dets, []
             if self.m.state == "running" and pose is not None:
                 v, w = self.m.step(self.now(), pose, dets)
-                self.announce_yellow(self.m.corrected(pose))
+                try:
+                    self.announce_yellow(self.m.corrected(pose))
+                except Exception as e:
+                    self.get_logger().warn("announce_yellow: %r" % (e,))
         if self.forward_only:
             v = max(0.0, v)
         self.cmd = (min(self.v_max, v), max(-self.w_max, min(self.w_max, w)))
@@ -373,7 +377,12 @@ class C05Planner(Node):
 
     def plan_loop(self):
         while rclpy.ok():
-            if not self.m.plan_worker(self.lock):
+            try:
+                busy = self.m.plan_worker(self.lock)
+            except Exception as e:   # keep the planner thread alive no matter what
+                self.get_logger().error("plan_worker: %r" % (e,))
+                busy = False
+            if not busy:
                 time.sleep(0.02)
 
     def announce_yellow(self, pose):

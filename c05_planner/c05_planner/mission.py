@@ -139,7 +139,7 @@ class Mission:
     def __init__(self, field=None, start="left", prior_file=None, mode="auto",
                  run_time=RULES["run_time"], v_max=0.21, w_max=2.0,
                  stuck_time=5.0, replan_period=1.0, log=print, forward_only=False,
-                 cam_offset=0.06, plan_speed=0.15, plan_slack=0.10):
+                 cam_offset=0.06, plan_speed=0.15, plan_slack=0.10, wd_time=4.0):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file
@@ -167,6 +167,8 @@ class Mission:
         self.last_replan = -1e9
         self.dirty = True
         self.hist = []          # (t, x, y, cmd_v)
+        self.wd_time = wd_time  # no-progress watchdog (rules: 10 s still = run over)
+        self.wd_anchor = self.wd_until = None
         self.recover_until = None
         self.explore_phase = None
         self.time_offset = 0.0  # second attempt continues the clock
@@ -358,6 +360,8 @@ class Mission:
         self.target, self.path, self.route = None, [], []
         self.hist.clear()
         self.recover_until = None
+        self.wd_anchor = self.wd_until = None
+        self.plan_pending_since = None
         self.t0 = now - elapsed
         self.state = "running"
         self.dirty = True
@@ -371,7 +375,108 @@ class Mission:
     def step(self, now, pose, detections=()):
         """pose = (x, y, yaw) in field frame (m, rad). detections in field frame:
         [{'color': 'blue'|'red'|'yellow'|'green'|'fallen', 'x':, 'y':}]
-        Returns (v, w)."""
+        Returns (v, w).
+
+        Wrapped by the no-progress watchdog: the rules end the run after 10 s
+        without moving, so whatever the planner does (exception, empty route,
+        planner thread starved, path refused), after wd_time seconds without
+        5 cm of travel the robot drives itself out of the spot."""
+        if self.state != "running":
+            self.wd_anchor = None
+            return 0.0, 0.0
+        try:
+            v, w = self._step_core(now, pose, detections)
+        except Exception as e:      # never let a planner bug freeze the robot
+            self.log("step error: %r" % (e,))
+            self.target, self.path, self.dirty = None, [], True
+            v, w = 0.0, 0.0
+        if self.state != "running":
+            return v, w
+        return self._watchdog(now, pose, v, w)
+
+    def _watchdog(self, now, raw, v, w):
+        # progress is measured on raw odometry: the line correction can shift
+        # the corrected pose while the wheels stand still
+        x, y = raw[0], raw[1]
+        pose = self.corrected(raw)
+        a = getattr(self, "wd_anchor", None)
+        if a is None or math.hypot(x - a[1], y - a[2]) > 0.05:
+            self.wd_anchor = (now, x, y)
+            self.wd_until = None
+            return v, w
+        if getattr(self, "wd_until", None) is not None:
+            if now < self.wd_until:
+                return self._escape(pose)
+            # escape window over without 5 cm of progress: try again soon
+            self.wd_until = None
+            self.wd_anchor = (now - self.wd_time + 1.0, a[1], a[2])
+            return v, w
+        if now - a[0] > self.wd_time:
+            self.wd_count = getattr(self, "wd_count", 0) + 1
+            self.log("watchdog: no progress for %.1f s at (%.2f, %.2f) -> escape #%d"
+                     % (now - a[0], x, y, self.wd_count))
+            if self.target is not None and self.target.kind == "bottle":
+                self.target.ref.attempts += 1
+            self.target, self.path, self.route = None, [], []
+            self.next_leg, self.recover_until = None, None
+            self.hist.clear()
+            self.dirty = True
+            self.wd_until = now + 3.0
+            self.wd_head = self._open_heading(pose)
+            self.wd_pdir = None
+            return self._escape(pose)
+        return v, w
+
+    def _free_ahead(self, x, y, h, check, max_d=0.4):
+        free = 0.0
+        while free < max_d and check(x + (free + 0.05) * math.cos(h), y + (free + 0.05) * math.sin(h), h):
+            free += 0.05
+        return free
+
+    def _open_heading(self, pose):
+        """Heading with the most free straight-line room, preferring small turns."""
+        x, y, yaw = pose
+        best = None
+        for k in range(0, 13):
+            for sgn in ((1,) if k in (0, 12) else (1, -1)):
+                h = yaw + sgn * k * math.pi / 12
+                free = self._free_ahead(x, y, h, self.f.pose_ok)
+                sc = free - 0.03 * k
+                if best is None or sc > best[0]:
+                    best = (sc, h)
+        return best[1]
+
+    def _escape(self, pose):
+        """Forward-only escape: turn to the open heading, then drive into it."""
+        x, y, yaw = pose
+        err = wrap(self.wd_head - yaw)
+        out_free = lambda px, py, ph: self.f.footprint_out(px, py, ph) is None
+        if abs(err) < 0.25:
+            for v in (0.10, 0.06):
+                ww = max(-self.w_max, min(self.w_max, 2.0 * err))
+                if self._arc_safe(pose, v, ww):
+                    return v, ww
+            if self._free_ahead(x, y, yaw, out_free, 0.05) >= 0.05:
+                return 0.05, 0.0
+        # pivot: keep one direction; prefer a sweep that keeps the margins,
+        # else one that at least never touches a line
+        pref = 1 if err >= 0 else -1
+        order = (self.wd_pdir, -self.wd_pdir) if self.wd_pdir else (pref, -pref)
+        for check in (self.f.pose_ok, out_free):
+            for sgn in order:
+                span = abs(err) if sgn == pref else 2 * math.pi - abs(err)
+                n = int(span / 0.1) + 1
+                if all(check(x, y, yaw + sgn * 0.1 * k) for k in range(n + 1)):
+                    self.wd_pdir = sgn
+                    return 0.0, sgn * self._turn_rate(span)
+        arc = self._margin_exit(pose)
+        if arc != (0.0, 0.0):
+            return arc
+        # last resort: a slow turn is still movement (10 s rule)
+        self.wd_pdir = self.wd_pdir or pref
+        return 0.0, self.wd_pdir * 0.4
+
+    def _step_core(self, now, pose, detections=()):
         if self.state != "running":
             return 0.0, 0.0
         pose = self.corrected(pose)
@@ -482,6 +587,18 @@ class Mission:
         if self.async_plan:
             # the ROS node runs plan_worker() in a background thread; the
             # control tick never waits for the solver
+            since = getattr(self, "plan_pending_since", None)
+            if since is None:
+                self.plan_pending_since = since = now
+            if now - since > 2.0 and self.target is None:
+                # background planner has not picked anything up for 2 s
+                # (thread dead or starved): plan right here instead
+                self.log("planner thread silent %.1f s -> planning in the control tick" % (now - since))
+                self.plan_request = None
+                self.plan_pending_since = None
+                self.async_plan = False     # degraded mode for the rest of the run
+                self._apply_route(self._compute_route(pose, tl), now, pose)
+                return
             self.plan_request = (now, pose, tl)
             self.last_replan = now
             self.dirty = False
@@ -527,6 +644,7 @@ class Mission:
         if req is None:
             return False
         self.plan_request = None
+        self.plan_pending_since = None
         now, pose, tl = req
         t0 = time.time()
         route = self._compute_route(pose, tl)
@@ -803,6 +921,35 @@ class Mission:
                     sc += 6.0 * min(0.05, self.f.pivot_clearance(nx, ny))
                 if sc > bs:
                     best, bs = (v, w), sc
+        if best == (0.0, 0.0):
+            best = self._margin_exit(pose)
+        return best
+
+    def _margin_exit(self, pose):
+        """The robot is already inside the safety margin of a line (drift,
+        correction jump), so every strict check fails and it would sit still.
+        Creep along the arc that never touches a line and gains the most
+        clearance."""
+        x, y, yaw = pose
+        c0 = self.f.clearance(x, y)
+        best, bs = (0.0, 0.0), 0.005
+        for v in (0.05, 0.08):
+            for wf in (-1.0, -0.6, -0.3, 0.0, 0.3, 0.6, 1.0):
+                w = wf * min(self.w_max, 1.0)
+                px, py, ph, ok = x, y, yaw, True
+                for _ in range(10):
+                    px += v * math.cos(ph) * 0.06
+                    py += v * math.sin(ph) * 0.06
+                    ph += w * 0.06
+                    if self.f.footprint_out(px, py, ph) is not None or self.f.clearance(px, py) < c0 - 0.005:
+                        ok = False
+                        break
+                if ok and self.f.clearance(px, py) - c0 > bs:
+                    best, bs = (v, w), self.f.clearance(px, py) - c0
+        if best == (0.0, 0.0):
+            for wf in (1.0, -1.0):      # turning in place without touching a line
+                if all(self.f.footprint_out(x, y, yaw + wf * 0.1 * k) is None for k in range(1, 6)):
+                    return 0.0, wf * 0.5
         return best
 
     def _stuck(self, now, pose):
@@ -825,6 +972,7 @@ class Mission:
                   "corr": [round(self.corr[0], 3), round(self.corr[1], 3), round(math.degrees(self.corr[2]), 2)],
                   "line_fixes": self.line_fixes, "line_disabled": getattr(self, "line_disabled", False),
                   "solve_ms": self.solve_ms, "tracks": len(self.sb.bottles),
+                  "watchdog_escapes": getattr(self, "wd_count", 0),
                   "time_left": None if (self.t0 is None or now is None) else round(self.time_left(now), 1),
                   "target": None if self.target is None else {
                       "kind": self.target.kind, "x": round(self.target.x, 3), "y": round(self.target.y, 3),
