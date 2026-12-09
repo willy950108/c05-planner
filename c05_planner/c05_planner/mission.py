@@ -312,7 +312,10 @@ class Mission:
         the clock keeps running, points restart from zero. The bottle map is
         kept; fallen bottles are skipped unless the referees stand them up
         again (bottles_reset=True)."""
-        elapsed = now - self.t0 if self.t0 is not None else 0.0
+        if self.t0 is None or self.state not in ("running", "done", "stopped"):
+            self.log("restart ignored: no run has started yet (state %s)" % self.state)
+            return False
+        elapsed = now - self.t0
         # team rule: the second attempt starts from the OTHER start zone
         self.start_name = start or ("left" if self.start_name == "right" else "right")
         sx, sy, syaw = self.f.starts[self.start_name]
@@ -338,6 +341,7 @@ class Mission:
         self.state = "running"
         self.dirty = True
         self.log("RESTART attempt %d from %s, %.1f s left" % (self.attempt, self.start_name, self.time_left(now)))
+        return True
 
     def time_left(self, now):
         return self.run_time - (now - self.t0)
@@ -395,7 +399,7 @@ class Mission:
             self.recover_until = None
             self.dirty = True
         if self._stuck(now, pose):
-            self.log("stuck -> back off")
+            self.log("stuck -> %s" % ("turn toward open space (forward only)" if self.forward_only else "back off"))
             if self.target is not None and self.target.kind == "bottle":
                 self.target.ref.attempts += 1
             self.target = None
@@ -418,6 +422,8 @@ class Mission:
                 a = best[1] if best else math.pi / 2
                 cmd = self._pivot(pose, a)
                 dur = abs(a) / max(0.1, self.w_max)
+            if self.forward_only:
+                cmd = (max(0.0, cmd[0]), cmd[1])
             self.recover_until = (now + dur, cmd)
             self.hist.clear()
             return cmd
@@ -427,6 +433,8 @@ class Mission:
             self._replan(now, pose, tl)
 
         v, w = self._follow(now, pose)
+        if self.forward_only and v < 0:
+            v = 0.0
         self.hist.append((now, pose[0], pose[1], v, pose[2]))
         return v, w
 

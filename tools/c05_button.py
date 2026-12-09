@@ -12,7 +12,9 @@ also allows "hold 5 s -> stop".
 Light: slow blink = planner not up yet, solid = ARMED (route ready),
        fast blink = running, double blink = finished / stopped.
 
-One-time setup for the power button (otherwise a press shuts the Pi down):
+The script GRABS the key device (EVIOCGRAB) so the desktop's pwrkey/pishutdown
+never sees presses while it runs. If this script is not running, the key
+behaves normally again (press twice = shutdown). Also set:
   sudo sed -i 's/^#\\?HandlePowerKey=.*/HandlePowerKey=ignore/' /etc/systemd/logind.conf
   sudo systemctl restart systemd-logind
   sudo apt install python3-evdev        # (gpio fallback: python3-gpiozero python3-lgpio)
@@ -142,7 +144,11 @@ def power_loop():
             break
     if dev is None:
         raise SystemExit("power button input device not found (is this a Pi 5?)")
-    print("listening on", dev.path, dev.name, flush=True)
+    # Take the key exclusively: on Pi OS with labwc, /usr/bin/pwrkey opens the
+    # shutdown dialog on the 1st press and powers off on the 2nd, and logind
+    # HandlePowerKey=ignore does not stop it. EVIOCGRAB keeps it from seeing presses.
+    dev.grab()
+    print("listening (grabbed) on", dev.path, dev.name, flush=True)
     t_down = None
     for ev in dev.read_loop():
         if ev.type == ecodes.EV_KEY and ev.code == ecodes.KEY_POWER:

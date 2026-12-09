@@ -108,3 +108,14 @@ def test_team_field_json_converts():
     json.dump(d, open(p, "w"))
     f = Field.from_json(p)
     assert not f.legal(0.30, 1.70) and f.legal(1.0, 1.0)
+
+
+def test_restart_ignored_before_first_start_and_no_reverse():
+    m = Mission(start="right", mode="explore", forward_only=True, log=lambda s: None)
+    m.prestart()
+    assert m.restart(1.0) is False and m.state == "armed"
+    m.run_start(0.0)
+    pose = m.start_pose
+    for k in range(200):              # static odometry: wheels in the air
+        v, w = m.step(k * 0.05, pose, [])
+        assert v >= 0.0

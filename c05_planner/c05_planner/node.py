@@ -309,6 +309,9 @@ class C05Planner(Node):
         parts = [x.strip() for x in msg.data.split(",")]
         start = parts[0] if parts and parts[0] in ("left", "right") else None
         with self.lock:
+            if self.m.state not in ("running", "done", "stopped") or self.m.t0 is None:
+                self.get_logger().warn("restart ignored: no run has started yet")
+                return
             self.odom_origin = self.odom      # robot was put back in the start zone
             self.hist_t, self.hist_p = [], []
             self.m.restart(self.now(), start=start, bottles_reset="reset" in parts)
