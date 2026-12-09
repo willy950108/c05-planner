@@ -390,7 +390,12 @@ class C05Planner(Node):
         with self.lock:
             st = self.m.status(self.now())
             st["guard_latched"] = bool(self.guard.get("boundary_latched"))
-            st["odom_pose"] = None if self.field_pose() is None else [round(v, 3) for v in self.field_pose()]
+            fp = self.field_pose()
+            st["odom_pose"] = None if fp is None else [round(v, 3) for v in fp]
+            # live planner pose = odometry + correction, same instant as odom_pose
+            st["pose"] = None if fp is None else [round(v, 3) for v in self.m.corrected(fp)]
+            st["odom_raw"] = None if self.odom is None else [round(v, 3) for v in self.odom]
+            st["odom_origin"] = None if self.odom_origin is None else [round(v, 3) for v in self.odom_origin]
             st["tick_ms_max"] = int(1000 * max(self.tick_dt)) if self.tick_dt else None
         self.status_pub.publish(String(data=json.dumps(st, ensure_ascii=False)))
 

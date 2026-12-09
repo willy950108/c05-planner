@@ -212,7 +212,7 @@ class Mission:
         return (raw[0] + self.corr[0], raw[1] + self.corr[1], wrap(raw[2] + self.corr[2]))
 
     def line_update(self, pts, raw_pose, gate=0.15, min_inliers=8, gain=0.8,
-                    max_step=0.02, max_turn=math.radians(1.5), lam=5.0, ang_tol=math.radians(15),
+                    max_step=0.02, max_turn=math.radians(0.7), lam=5.0, ang_tol=math.radians(8),
                     max_total=0.25):
         """Camera black-line points (robot frame) -> pose correction.
         1) RANSAC fits up to 3 straight lines in the points (a shadow blob or
@@ -274,7 +274,7 @@ class Mission:
         # sanity: a correction that runs away means wrong matches or a bad
         # camera calibration -> stop trusting the camera for this run
         if math.hypot(self.corr[0] + dx, self.corr[1] + dy) > max_total or \
-                abs(self.corr[2] + dth) > math.radians(12):
+                abs(self.corr[2] + dth) > math.radians(8):
             if not getattr(self, "line_disabled", False):
                 self.log("line correction disabled: total correction too large %s" % (self.corr,))
             self.line_disabled = True
@@ -398,7 +398,12 @@ class Mission:
             if d < 0.40 and self.next_leg is None and len(self.route) > 1 \
                     and self._same(self.route[0], self.target):
                 nxt = self.route[1]
-                self.next_leg = (nxt, self._plan_path((b.x, b.y, pose[2]), nxt))
+                if self.async_plan:
+                    # computed by the background planner, not in the control tick
+                    self.next_leg = (nxt, None)
+                    self.leg_request = (nxt, (b.x, b.y, pose[2]))
+                else:
+                    self.next_leg = (nxt, self._plan_path((b.x, b.y, pose[2]), nxt))
             if d < 0.10 and b.state in ("upright", "expected"):
                 self.sb.mark_hit(b, now)
                 self.target = None
@@ -484,6 +489,24 @@ class Mission:
     def plan_worker(self, lock):
         """Call repeatedly from a background thread. Solves outside the lock,
         applies the result inside it."""
+        lr = getattr(self, "leg_request", None)
+        if lr is not None:
+            self.leg_request = None
+            nxt, start = lr
+            path = self._plan_path(start, nxt)
+            with lock:
+                if self.next_leg is not None and self.next_leg[0] is nxt:
+                    self.next_leg = (nxt, path)
+            return True
+        pr = getattr(self, "path_request", None)
+        if pr is not None:
+            self.path_request = None
+            tgt, start = pr
+            path = self._plan_path(start, tgt)
+            with lock:
+                if self.target is tgt and path:
+                    self.path = path
+            return True
         req = self.plan_request
         if req is None:
             return False
@@ -519,6 +542,11 @@ class Mission:
         # a path computed a moment ago is fine if its start is still close
         if path and math.hypot(path[0][0] - pose[0], path[0][1] - pose[1]) < 0.10:
             self.path = list(path)
+        elif self.async_plan:
+            # never search in the control tick: start toward the target and let
+            # the background planner deliver the real path a moment later
+            self.path = []                  # turn toward it until the path arrives
+            self.path_request = (new, pose)
         else:
             self.path = self._plan_path(pose, new) or []
 
@@ -569,7 +597,10 @@ class Mission:
 
     def _follow(self, now, pose):
         x, y, yaw = pose
-        if self.target is None or not self.path:
+        if self.target is not None and not self.path:
+            err = wrap(math.atan2(self.target.y - y, self.target.x - x) - yaw)
+            return 0.0, math.copysign(min(0.6, self._turn_rate(abs(err))), err) if abs(err) > 0.1 else 0.0
+        if self.target is None:
             return 0.0, 0.9  # nothing to do: look around (never stand still 10 s)
         if self.target.kind == "explore":
             reach = 0.07 if self.target.yaw is not None else 0.12
@@ -625,7 +656,10 @@ class Mission:
             # already aligned, re-plan; if that keeps failing, back off.
             self.blocked = getattr(self, "blocked", 0) + 1
             if self.blocked == 3:
-                self.path = self._plan_path(pose, self.target) or self.path
+                if self.async_plan:
+                    self.path_request = (self.target, pose)
+                else:
+                    self.path = self._plan_path(pose, self.target) or self.path
             if self.blocked > 10:
                 self.blocked = 0
                 self.dirty = True

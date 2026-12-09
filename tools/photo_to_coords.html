@@ -48,8 +48,8 @@ h2{font-size:14px;margin:14px 0 4px}
     <table id="botTab"></table>
     <h2>3. 匯出</h2>
     <div class="row"><button id="dl">下載 bottles_prior.json</button><button id="copy">複製 JSON</button><button id="clear">全部清除</button></div>
-    <div id="msg" class="warn"></div><textarea id="out" hidden style="width:100%;height:120px;font:12px monospace"></textarea>
-    <div class="mut">在 claude.ai 頁面裡下載可能被擋，請用「複製 JSON」；存成本機 HTML 打開則兩種都能用。把檔案放到車上 launch 參數 prior_file 指定的位置（預設 ~/c05/bottles_prior.json）。沒有檔案或檔案有誤時，車子自動改用自己探索（模式 A）。</div>
+    <div id="msg" class="warn"></div><textarea id="out" hidden readonly style="width:100%;height:140px;font:12px monospace" onclick="this.select()"></textarea>
+    <div class="mut">按下載或複製後，下方會顯示 JSON 全文，萬一下載和複製都不行，可以直接選取文字自己存檔。把檔案放到車上 launch 參數 prior_file 指定的位置（預設 ~/c05/bottles_prior.json）。沒有檔案或檔案有誤時，車子自動改用自己探索（模式 A）。</div>
   </aside>
 </main>
 <script>
@@ -171,8 +171,15 @@ function exportJSON(){if(!H){msg('先完成對位（至少 4 點）');return nul
     bottles:st.bottles.map((b,i)=>({id:'Q'+String(i+1).padStart(2,'0'),color:b.color,x_m:+(b.x/100).toFixed(3),y_m:+(b.y/100).toFixed(3),x_cm:+b.x.toFixed(1),y_cm:+b.y.toFixed(1)})),
     refs:st.refs.map(r=>({name:r.name,x_cm:r.x,y_cm:r.y,err_cm:r.err!=null?+r.err.toFixed(2):null}))};
   return JSON.stringify(out,null,1);}
-document.getElementById('dl').onclick=()=>{const s=exportJSON();if(!s)return;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([s],{type:'application/json'}));a.download='bottles_prior.json';a.click();};
-document.getElementById('copy').onclick=()=>{const s=exportJSON();if(!s)return;navigator.clipboard.writeText(s).then(()=>msg('已複製，貼到車上的 bottles_prior.json'),()=>{document.getElementById('out').value=s;document.getElementById('out').hidden=false;msg('無法自動複製，請手動複製下方文字');});};
+let dlApi=null;
+if(window.claude&&typeof window.claude.use==='function'){window.claude.use('downloads').then(d=>{dlApi=d;}).catch(()=>{});}
+function showOut(s){const o=document.getElementById('out');o.value=s;o.hidden=false;}
+document.getElementById('dl').onclick=async()=>{const s=exportJSON();if(!s)return;showOut(s);
+  if(dlApi){try{await dlApi.save({filename:'bottles_prior.json',data:s});msg('已下載 bottles_prior.json');return;}catch(e){msg('下載被取消或被擋，請用下方文字或「複製 JSON」');return;}}
+  try{const url=URL.createObjectURL(new Blob([s],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='bottles_prior.json';a.style.display='none';document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(url);a.remove();},2000);
+    msg('已送出下載；若沒有出現檔案，請複製下方文字存成 bottles_prior.json');}
+  catch(e){msg('這個瀏覽器不允許下載，請複製下方文字存成 bottles_prior.json');}};
+document.getElementById('copy').onclick=()=>{const s=exportJSON();if(!s)return;showOut(s);navigator.clipboard.writeText(s).then(()=>msg('已複製，貼到車上的 bottles_prior.json'),()=>{document.getElementById('out').value=s;document.getElementById('out').hidden=false;msg('無法自動複製，請手動複製下方文字');});};
 let clr=0;document.getElementById('clear').onclick=()=>{if(!clr){clr=1;msg('再按一次「全部清除」確認');setTimeout(()=>clr=0,3000);return;}{clr=0;msg('');st={refs:[],bottles:[],img:null};img=new Image();img.onload=()=>{fit();refresh();};H=null;refresh();draw();}};
 window.addEventListener('resize',fit);
 load();fit();refresh();

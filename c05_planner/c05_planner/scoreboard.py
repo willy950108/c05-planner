@@ -101,7 +101,7 @@ class Scoreboard:
         by = {}
         for b in self.bottles:
             by[b.state] = by.get(b.state, 0) + 1
-        return {"score": self.attempt_score(), "fallen_total": self.score(), "max": self.max_total(),
+        return {"live_tracks": self.live_count(), "score": self.attempt_score(), "fallen_total": self.score(), "max": self.max_total(),
                 "reds_remaining": self.reds_remaining(),
                 "remaining_value": sum(self.value(b.color) * b.conf for b in self.targets()),
                 "states": by, "unseen": self.unseen_count()}
@@ -126,7 +126,9 @@ class Scoreboard:
             gate = 0.12 + 0.12 * r
             best, bd = None, gate
             for bt in self.bottles:
-                if bt.state == "missing" or bt.id in used:
+                if bt.id in used:
+                    continue
+                if bt.state == "missing" and bt.source != "photo":
                     continue
                 if c != "fallen" and bt.color != c:
                     continue
@@ -140,6 +142,18 @@ class Scoreboard:
                     self._set(best, "fallen", now, "seen fallen")
                     used.add(best.id)
                 continue
+            if best is None:
+                # photo mode: anything near a photo bottle IS that bottle (the
+                # photo is the truth for positions; colour can be mis-read)
+                ph = [bt for bt in self.bottles if bt.source == "photo" and bt.id not in used
+                      and bt.state != "fallen"]
+                if ph:
+                    near = min(ph, key=lambda bt: math.hypot(bt.x - d["x"], bt.y - d["y"]))
+                    dn = math.hypot(near.x - d["x"], near.y - d["y"])
+                    if dn < 0.25 + 0.10 * r and (near.color == c or dn < 0.15):
+                        best = near
+                    elif dn < 0.35:
+                        continue          # never spawn a new bottle right next to a photo bottle
             if best is None and self._color_full(c):
                 # colour already at its rule count: this must be one we know
                 cands = [bt for bt in self.bottles if bt.color == c and bt.state not in ("missing", "fallen")
@@ -157,13 +171,16 @@ class Scoreboard:
                 used.add(nb.id)
                 continue
             used.add(best.id)
-            a = 0.3 if best.seen > 2 else 0.5
+            a = (0.08 if best.source == "photo" else (0.3 if best.seen > 2 else 0.5))
             best.x += a * (d["x"] - best.x)
             best.y += a * (d["y"] - best.y)
             best.seen += 1
             best.misses = 0
             best.last_seen = now
-            if best.state == "tentative" and best.seen >= 2:
+            if best.state == "missing":
+                best.conf = 1.0
+                self._set(best, "upright", now, "seen again")
+            elif best.state == "tentative" and best.seen >= (3 if self.has_photo() else 2):
                 best.conf = 1.0
                 self._set(best, "upright", now, "confirmed new")
                 self._absorb_prior(best)
@@ -183,19 +200,25 @@ class Scoreboard:
                 bt.misses += 1
                 if bt.state == "hit_pending" and bt.misses >= 3:
                     self._set(bt, "fallen", now, "gone after hit")
-                elif bt.state == "expected" and bt.misses >= (6 if bt.source == "photo" else 3):
+                elif bt.state == "expected" and bt.misses >= (15 if bt.source == "photo" else 3):
                     self._set(bt, "missing", now, "not at expected spot")
-                elif bt.state == "upright" and bt.misses >= 8:
+                elif bt.state == "upright" and bt.misses >= (15 if bt.source == "photo" else 8):
                     # never hit by us: treat as a false/moved detection, no points
                     self._set(bt, "missing", now, "vanished")
         self._merge_duplicates(now)
+
+    def has_photo(self):
+        return any(bt.source == "photo" for bt in self.bottles)
+
+    def live_count(self):
+        return sum(1 for bt in self.bottles if bt.state in ("tentative", "upright", "expected", "hit_pending"))
 
     def _color_full(self, c):
         n = sum(1 for bt in self.bottles if bt.color == c and bt.state not in ("missing",)
                 and bt.source != "prior")
         return n >= self.rules["counts"].get(c, 99)
 
-    def _merge_duplicates(self, now, radius=0.12):
+    def _merge_duplicates(self, now, radius=0.15):
         act = [bt for bt in self.bottles if bt.state in ("tentative", "upright", "expected")]
         drop = set()
         for i, p in enumerate(act):
@@ -205,7 +228,11 @@ class Scoreboard:
                 if q.id in drop or q.color != p.color:
                     continue
                 if math.hypot(p.x - q.x, p.y - q.y) < radius:
-                    keep, gone = (p, q) if p.seen >= q.seen else (q, p)
+                    # a photo bottle always wins over a camera-only track
+                    if (p.source == "photo") != (q.source == "photo"):
+                        keep, gone = (p, q) if p.source == "photo" else (q, p)
+                    else:
+                        keep, gone = (p, q) if p.seen >= q.seen else (q, p)
                     keep.seen += gone.seen
                     drop.add(gone.id)
         if drop:
