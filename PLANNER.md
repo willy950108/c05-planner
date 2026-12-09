@@ -64,7 +64,7 @@ ros2 service call /c05/calibrate_lines std_srvs/srv/Trigger
 | 狀態 | `/c05/planner_status` | String JSON（計分板、路線、每顆瓶狀態） |
 | 本機控制 | UDP 127.0.0.1:47805 | `start` `restart` `stop` `status` `calibrate`（給按鈕腳本） |
 
-launch 參數：`start` `mode` `prior_file` `field_file`（可直接吃你們的 c05/field.json）`v_max`（預設 0.18）`w_max`（預設 0.42＝Guard 上限；Guard 放寬後改 1.5）`ir_safe`（Guard 照舊時 true）`forward_only`。
+launch 參數：`start` `mode` `prior_file` `field_file`（可直接吃你們的 c05/field.json）`v_max`（預設 0.18）`w_max`（實車目前用 1.0）`ir_safe`（Guard 照舊時 true）`forward_only`。
 
 ## 檔案
 ```

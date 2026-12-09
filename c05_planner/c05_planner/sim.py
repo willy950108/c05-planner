@@ -154,8 +154,10 @@ class Sim:
                 import contextlib
                 mission.plan_worker(contextlib.nullcontext())
             # simple acceleration limits
-            v_cur += max(-0.5 * dt * 4, min(0.5 * dt * 4, v - v_cur))
-            w_cur += max(-6 * dt, min(6 * dt, w - w_cur))
+            # measured through the team's Guard (2026-12-09): first-order lag
+            # ~0.13 s, steady w ~0.95 x command, coast after stop ~0.13 x w
+            v_cur += (v - v_cur) * min(1.0, dt / 0.15)
+            w_cur += (0.95 * w - w_cur) * min(1.0, dt / 0.13)
             nx = x + v_cur * math.cos(yaw) * dt
             ny = y + v_cur * math.sin(yaw) * dt
             nyaw = yaw + w_cur * dt

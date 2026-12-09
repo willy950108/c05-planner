@@ -582,7 +582,7 @@ class Mission:
             if math.hypot(self.target.x - x, self.target.y - y) < reach or self.explore_phase:
                 self.explore_phase = True
                 err = wrap(self.target.yaw - yaw)
-                if abs(err) < 0.12:
+                if abs(err) < 0.10:
                     if isinstance(self.target.ref, int):
                         self.pl.lap[self.target.ref][3] = True
                     self.target = None
@@ -610,7 +610,7 @@ class Mission:
         gx, gy = self.path[0]
         err = wrap(math.atan2(gy - y, gx - x) - yaw)
         if abs(err) > 0.5:
-            w = math.copysign(self.w_max * 0.9, err)
+            w = math.copysign(self._turn_rate(abs(err)), err)
             v = min(0.07, self.v_max * 0.4) if abs(err) < 1.6 else 0.0   # keep rolling through the turn
             if self.f.ir_safe and self.f.pivot_clearance(x, y) > 0:
                 v = 0.0     # no reversing: never roll into a spot we cannot turn in
@@ -696,9 +696,15 @@ class Mission:
             n = int(span / 0.1) + 1
             if all(self.f.pose_ok(x, y, yaw + sgn * 0.1 * k) for k in range(n + 1)):
                 self.pivot_dir = sgn
-                return 0.0, sgn * self.w_max * 0.95
+                return 0.0, sgn * self._turn_rate(span)
         self.pivot_dir = None
         return self._best_arc(pose)
+
+    def _turn_rate(self, remaining, coast_tau=0.135, w_min=0.25):
+        """Pivot speed that lets the robot coast to the target heading:
+        measured coast after a stop is ~0.135 s x w, so command
+        w <= remaining / (coast_tau + 0.15) and never above w_max."""
+        return max(w_min, min(self.w_max, remaining / (coast_tau + 0.15)))
 
     def _best_arc(self, pose):
         """Small dynamic-window search over forward arcs that stay legal."""
