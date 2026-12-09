@@ -1,0 +1,24 @@
+# ROS2 build artifacts
+build/
+install/
+log/
+__pycache__/
+*.pyc
+.pytest_cache/
+# rosbags / recordings
+*.bag
+*.db3
+*.mcap
+rosbag*/
+bags/
+# models (too large for git)
+*.pt
+*.onnx
+*_ncnn_model/
+*.param
+*.bin
+# misc
+*.tgz
+*.zip
+.DS_Store
+Thumbs.db

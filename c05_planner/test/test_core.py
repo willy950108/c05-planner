@@ -1,0 +1,90 @@
+import json
+import math
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from c05_planner.field import Field  # noqa: E402
+from c05_planner.grid import Grid  # noqa: E402
+from c05_planner.mission import Mission, load_prior_file  # noqa: E402
+from c05_planner.scoreboard import Scoreboard  # noqa: E402
+from c05_planner.sim import Sim, practice_layout  # noqa: E402
+
+
+def test_starts_legal_and_lines_illegal():
+    f = Field()
+    for s in f.starts.values():
+        assert f.legal(s[0], s[1])
+    assert not f.legal(0.30, 1.70)      # on S1
+    assert not f.legal(1.80, 1.00)      # circle centre
+    assert not f.legal(0.01, 1.00)      # border
+
+
+def test_paths_never_cross_a_line():
+    f = Field()
+    g = Grid(f)
+    pts = [(0.15, 1.75), (3.35, 0.15), (0.244, 0.227), (3.395, 1.772), (1.8, 1.84), (1.8, 0.16)]
+    for a in pts:
+        for b in pts:
+            if a == b:
+                continue
+            p = g.path(a, b)
+            assert p, (a, b)
+            for u, v in zip(p, p[1:]):
+                assert f.segment_legal(u, v, step=0.005) or not f.legal(*u), (a, b, u, v)
+
+
+def test_prior_loader_formats_and_fallback():
+    f = Field()
+    d = tempfile.mkdtemp()
+    good = os.path.join(d, "g.json")
+    json.dump({"bottles": [{"id": "P%d" % i, "color": "藍", "x_cm": 50 + 10 * i, "y_cm": 100}
+                           for i in range(6)]}, open(good, "w"))
+    b, prob = load_prior_file(good, f)
+    assert b and len(b) == 6 and abs(b[0][1] - 0.5) < 1e-9
+    bad = os.path.join(d, "b.json")
+    open(bad, "w").write("{not json")
+    assert load_prior_file(bad, f)[0] is None
+    assert load_prior_file(os.path.join(d, "missing.json"), f)[0] is None
+    m = Mission(prior_file=bad, mode="auto", log=lambda s: None)
+    assert m.prestart() == "A-explore"
+
+
+def test_scoreboard_red_bonus_and_hits():
+    sb = Scoreboard()
+    reds = [sb.add_prior("red", 0.5 + 0.2 * i, 1.0, 1.0, "photo") for i in range(6)]
+    for r in reds[:5]:
+        r.state = "fallen"
+    assert sb.score() == 10
+    reds[5].state = "fallen"
+    assert sb.score() == 15
+    b = sb.add_prior("blue", 2.0, 0.5, 1.0, "photo")
+    sb.mark_hit(b, 10.0)
+    sb.tick(15.0)
+    assert b.state == "fallen"
+
+
+def test_zero_velocity_before_start():
+    m = Mission(log=lambda s: None)
+    m.prestart()
+    assert m.step(0.0, m.start_pose, []) == (0.0, 0.0)
+
+
+def test_sim_short_run_no_out():
+    m = Mission(start="left", mode="explore", run_time=20.0, log=lambda s: None)
+    r = Sim(practice_layout(), seed=2).run(m)
+    assert r["out"] is None
+    assert r["score"] > 0
+
+
+def test_restart_keeps_map_and_skips_fallen():
+    m = Mission(start="right", mode="explore", run_time=60.0, log=lambda s: None)
+    m.prestart()
+    m.run_start(0.0)
+    b = m.sb.add_prior("blue", 1.0, 1.0, 1.0, "photo")
+    b.state = "fallen"
+    m.restart(20.0, start="left")
+    assert b.state == "fallen" and getattr(b, "counted_before", False)
+    assert abs(m.time_left(20.0) - 40.0) < 1e-6
+    assert m.sb.attempt_score() == 0

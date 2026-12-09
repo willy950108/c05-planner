@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C05 拍照匯入瓶位</title>
+<meta name="claude:search" content="A tool that turns one photo of a robot competition field into bottle coordinates. You click known field points to align the photo, then click each bottle to get its position in centimetres, and copy or download the result as JSON. Shows the photo with overlaid field lines and a small top-down map.">
+<style>
+:root{--bg:#f6f6f4;--fg:#1d1d1f;--mut:#6b6b70;--line:#d8d8d4;--acc:#2563eb}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,-apple-system,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--fg)}
+header{padding:10px 14px;border-bottom:1px solid var(--line);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+h1{font-size:16px;margin:0 8px 0 0}
+main{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:0;height:calc(100vh - 52px)}
+@media (max-width:900px){main{grid-template-columns:1fr;height:auto}#wrap{height:70vh}}
+#wrap{position:relative;overflow:hidden;background:#222;touch-action:none}
+#cv{position:absolute;left:0;top:0;cursor:crosshair}
+aside{border-left:1px solid var(--line);padding:12px;overflow:auto;background:#fff}
+button,select,label.btn{font:inherit;padding:6px 10px;border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer}
+button.on{outline:2px solid var(--acc)}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
+.mut{color:var(--mut);font-size:12px}
+table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:3px 4px;border-bottom:1px solid #eee;text-align:left}
+.sw{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px;vertical-align:middle}
+.warn{color:#b45309}.ok{color:#15803d}
+h2{font-size:14px;margin:14px 0 4px}
+#mini{width:100%;border:1px solid var(--line);background:#fafafa}
+</style>
+</head>
+<body>
+<header>
+  <h1>C05 拍照匯入瓶位</h1>
+  <label class="btn">選擇照片<input id="file" type="file" accept="image/*" hidden></label>
+  <span class="mut">滾輪/雙指縮放，拖曳平移，點一下標點。</span>
+</header>
+<main>
+  <div id="wrap"><canvas id="cv"></canvas></div>
+  <aside>
+    <h2>1. 對位：點場地上已知的點（至少 4 點）</h2>
+    <div class="row"><select id="refSel"></select><button id="refMode">標這個點</button></div>
+    <div class="mut">建議先點四個外框角落，再加幾個線段端點讓誤差更小。</div>
+    <table id="refTab"></table>
+    <div id="hInfo" class="mut"></div>
+    <h2>2. 標瓶子：點瓶子「底部中心」</h2>
+    <div class="row" id="colors"></div>
+    <div class="mut">鍵盤 1 藍 2 紅 3 黃 4 綠，Backspace 刪最後一個。</div>
+    <div id="counts" class="mut"></div>
+    <canvas id="mini" width="360" height="200"></canvas>
+    <table id="botTab"></table>
+    <h2>3. 匯出</h2>
+    <div class="row"><button id="dl">下載 bottles_prior.json</button><button id="copy">複製 JSON</button><button id="clear">全部清除</button></div>
+    <div id="msg" class="warn"></div><textarea id="out" hidden style="width:100%;height:120px;font:12px monospace"></textarea>
+    <div class="mut">在 claude.ai 頁面裡下載可能被擋，請用「複製 JSON」；存成本機 HTML 打開則兩種都能用。把檔案放到車上 launch 參數 prior_file 指定的位置（預設 ~/c05/bottles_prior.json）。沒有檔案或檔案有誤時，車子自動改用自己探索（模式 A）。</div>
+  </aside>
+</main>
+<script>
+// ---- field reference points (cm, origin bottom-left) ----
+const REFS = [
+  ["外框 左下 (0,0)",0,0],["外框 右下 (360,0)",360,0],["外框 右上 (360,200)",360,200],["外框 左上 (0,200)",0,200],
+  ["左上起點牆 下端 (30,150)",30,150],["左上起點牆 上端 (30,200)",30,200],
+  ["右下起點牆 左端 (310,30)",310,30],
+  ["右上障礙區 直線下端 (310,150)",310,150],["右上障礙區 橫線左端 (335,150)",335,150],
+  ["左下障礙區 直線上端 (50,50)",50,50],["左下障礙區 左短線右端 (10,50)",10,50],["左下障礙區 右短線左端 (40,50)",40,50],
+  ["左牆 下端 (25,85)",25,85],["左牆 上端 (25,115)",25,115],
+  ["右牆 左端 (300,105)",300,105],["右牆 右端 (330,105)",330,105],
+  ["中圓 最下點 (180,70)",180,70],["中圓 最上點 (180,130)",180,130],["中圓 最左點 (150,100)",150,100],["中圓 最右點 (210,100)",210,100],
+  ["上菱形 上頂點 (180,200)",180,200],["下菱形 下頂點 (180,0)",180,0],
+];
+const COLORS = {blue:["藍","#2563eb",15],red:["紅","#dc2626",6],yellow:["黃","#ca8a04",2],green:["綠","#16a34a",2]};
+const SEGS = [[30,150,30,200],[310,30,360,30],[310,150,310,200],[335,150,360,150],[50,0,50,50],[0,50,10,50],[40,50,50,50],[25,85,25,115],[300,105,330,105],[0,0,360,0],[360,0,360,200],[360,200,0,200],[0,200,0,0]];
+const KEY='c05photo:v1';
+let st = {refs:[], bottles:[], img:null};
+let img = new Image(), H=null, Hinv=null;
+let view = {s:1, x:0, y:0};
+let mode = 'bottle', color='blue';
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d'), wrap=document.getElementById('wrap');
+
+function save(){ try{localStorage.setItem(KEY, JSON.stringify(st));}catch(e){} }
+function load(){ try{const s=JSON.parse(localStorage.getItem(KEY)); if(s){st=s; if(st.img){img.src=st.img;}}}catch(e){} }
+
+// ---- homography (DLT, normalized, least squares) ----
+function normT(pts){let mx=0,my=0;pts.forEach(p=>{mx+=p[0];my+=p[1]});mx/=pts.length;my/=pts.length;let d=0;pts.forEach(p=>{d+=Math.hypot(p[0]-mx,p[1]-my)});d=d/pts.length||1;const s=Math.SQRT2/d;return [[s,0,-s*mx],[0,s,-s*my],[0,0,1]];}
+function ap(M,p){const w=M[2][0]*p[0]+M[2][1]*p[1]+M[2][2];return [(M[0][0]*p[0]+M[0][1]*p[1]+M[0][2])/w,(M[1][0]*p[0]+M[1][1]*p[1]+M[1][2])/w];}
+function mul(A,B){const C=[[0,0,0],[0,0,0],[0,0,0]];for(let i=0;i<3;i++)for(let j=0;j<3;j++)for(let k=0;k<3;k++)C[i][j]+=A[i][k]*B[k][j];return C;}
+function inv3(m){const [a,b,c]=m[0],[d,e,f]=m[1],[g,h,i]=m[2];const A=e*i-f*h,B=-(d*i-f*g),C=d*h-e*g;const det=a*A+b*B+c*C;if(Math.abs(det)<1e-12)return null;return [[A/det,-(b*i-c*h)/det,(b*f-c*e)/det],[B/det,(a*i-c*g)/det,-(a*f-c*d)/det],[C/det,-(a*h-b*g)/det,(a*e-b*d)/det]];}
+function solve(A,b){const n=b.length;for(let i=0;i<n;i++){let p=i;for(let r=i+1;r<n;r++)if(Math.abs(A[r][i])>Math.abs(A[p][i]))p=r;[A[i],A[p]]=[A[p],A[i]];[b[i],b[p]]=[b[p],b[i]];if(Math.abs(A[i][i])<1e-12)return null;for(let r=i+1;r<n;r++){const f=A[r][i]/A[i][i];for(let c=i;c<n;c++)A[r][c]-=f*A[i][c];b[r]-=f*b[i];}}const x=new Array(n).fill(0);for(let i=n-1;i>=0;i--){let s=b[i];for(let c=i+1;c<n;c++)s-=A[i][c]*x[c];x[i]=s/A[i][i];}return x;}
+function homography(src,dst){ // maps src(image px)->dst(field cm)
+  const Ts=normT(src),Td=normT(dst);const s=src.map(p=>ap(Ts,p)),d=dst.map(p=>ap(Td,p));
+  const N=Array.from({length:8},()=>new Array(8).fill(0)),r=new Array(8).fill(0);
+  for(let k=0;k<s.length;k++){const [x,y]=s[k],[u,v]=d[k];
+    const rows=[[x,y,1,0,0,0,-u*x,-u*y,u],[0,0,0,x,y,1,-v*x,-v*y,v]];
+    for(const row of rows){for(let i=0;i<8;i++){for(let j=0;j<8;j++)N[i][j]+=row[i]*row[j];r[i]+=row[i]*row[8];}}}
+  const h=solve(N,r);if(!h)return null;const Hn=[[h[0],h[1],h[2]],[h[3],h[4],h[5]],[h[6],h[7],1]];
+  const Tdi=inv3(Td);return mul(mul(Tdi,Hn),Ts);
+}
+function recompute(){
+  H=Hinv=null;const r=st.refs.filter(p=>p.px);
+  const info=document.getElementById('hInfo');
+  if(r.length>=4){H=homography(r.map(p=>p.px),r.map(p=>[p.x,p.y]));if(H)Hinv=inv3(H);}
+  if(H){let e=0,em=0;r.forEach(p=>{const q=ap(H,p.px);p.err=Math.hypot(q[0]-p.x,q[1]-p.y);e+=p.err;em=Math.max(em,p.err);});
+    info.innerHTML=`對位完成：平均誤差 ${(e/r.length).toFixed(1)} cm，最大 ${em.toFixed(1)} cm `+(r.length===4?'<span class="warn">（只有 4 點無法估誤差，建議再加點）</span>':em>4?'<span class="warn">（誤差偏大，檢查點位）</span>':'<span class="ok">OK</span>');}
+  else info.textContent=`已標 ${r.length} / 4 點`;
+  st.bottles.forEach(b=>{if(H){const q=ap(H,b.px);b.x=q[0];b.y=q[1];}});
+}
+
+// ---- drawing ----
+function fit(){cv.width=wrap.clientWidth;cv.height=wrap.clientHeight;if(img.width&&!view.fitted){view.s=Math.min(cv.width/img.width,cv.height/img.height);view.x=(cv.width-img.width*view.s)/2;view.y=(cv.height-img.height*view.s)/2;view.fitted=true;}draw();}
+function toScr(p){return [p[0]*view.s+view.x,p[1]*view.s+view.y];}
+function toImg(x,y){return [(x-view.x)/view.s,(y-view.y)/view.s];}
+function draw(){
+  ctx.setTransform(1,0,0,1,0,0);ctx.fillStyle='#222';ctx.fillRect(0,0,cv.width,cv.height);
+  if(!img.width){ctx.fillStyle='#bbb';ctx.font='16px system-ui';ctx.fillText('先選擇一張從場邊拍的全場照片',20,30);return;}
+  ctx.drawImage(img,view.x,view.y,img.width*view.s,img.height*view.s);
+  if(Hinv){ctx.strokeStyle='rgba(0,255,255,.85)';ctx.lineWidth=1.5;
+    const L=(a,b)=>{ctx.beginPath();for(let t=0;t<=20;t++){const p=toScr(ap(Hinv,[a[0]+(b[0]-a[0])*t/20,a[1]+(b[1]-a[1])*t/20]));t?ctx.lineTo(...p):ctx.moveTo(...p);}ctx.stroke();};
+    SEGS.forEach(s=>L([s[0],s[1]],[s[2],s[3]]));
+    ctx.beginPath();for(let k=0;k<=48;k++){const a=k/48*2*Math.PI;const p=toScr(ap(Hinv,[180+30*Math.cos(a),100+30*Math.sin(a)]));k?ctx.lineTo(...p):ctx.moveTo(...p);}ctx.stroke();
+    [[180,184],[180,16]].forEach(c=>{ctx.beginPath();[[0,16],[16,0],[0,-16],[-16,0],[0,16]].forEach((d,k)=>{const p=toScr(ap(Hinv,[c[0]+d[0],c[1]+d[1]]));k?ctx.lineTo(...p):ctx.moveTo(...p);});ctx.stroke();});
+  }
+  st.refs.forEach(r=>{if(!r.px)return;const p=toScr(r.px);ctx.strokeStyle='#ff0';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(p[0]-8,p[1]);ctx.lineTo(p[0]+8,p[1]);ctx.moveTo(p[0],p[1]-8);ctx.lineTo(p[0],p[1]+8);ctx.stroke();});
+  st.bottles.forEach((b,i)=>{const p=toScr(b.px);ctx.fillStyle=COLORS[b.color][1];ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.beginPath();ctx.arc(p[0],p[1],6,0,7);ctx.fill();ctx.stroke();ctx.fillStyle='#fff';ctx.font='12px system-ui';ctx.fillText(String(i+1),p[0]+8,p[1]-6);});
+}
+function drawMini(){
+  const m=document.getElementById('mini'),c=m.getContext('2d');c.clearRect(0,0,360,200);
+  const Y=y=>200-y;c.strokeStyle='#111';c.lineWidth=1.5;SEGS.forEach(s=>{c.beginPath();c.moveTo(s[0],Y(s[1]));c.lineTo(s[2],Y(s[3]));c.stroke();});
+  c.beginPath();c.arc(180,100,30,0,7);c.stroke();
+  st.bottles.forEach(b=>{if(b.x==null)return;c.fillStyle=COLORS[b.color][1];c.beginPath();c.arc(b.x,Y(b.y),4,0,7);c.fill();});
+}
+function tables(){
+  const rs=document.getElementById('refTab');
+  rs.innerHTML='<tr><th>參考點</th><th>誤差</th><th></th></tr>'+st.refs.map((r,i)=>`<tr><td>${r.name}</td><td>${r.err!=null&&H?r.err.toFixed(1)+' cm':''}</td><td><a href="#" data-dr="${i}">刪</a></td></tr>`).join('');
+  const bt=document.getElementById('botTab');
+  bt.innerHTML='<tr><th>#</th><th>顏色</th><th>x cm</th><th>y cm</th><th></th></tr>'+st.bottles.map((b,i)=>{const bad=b.x!=null&&(b.x<0||b.x>360||b.y<0||b.y>200);return `<tr><td>${i+1}</td><td><span class="sw" style="background:${COLORS[b.color][1]}"></span>${COLORS[b.color][0]}</td><td class="${bad?'warn':''}">${b.x!=null?b.x.toFixed(1):'—'}</td><td class="${bad?'warn':''}">${b.y!=null?b.y.toFixed(1):'—'}</td><td><a href="#" data-db="${i}">刪</a></td></tr>`;}).join('');
+  const cnt=document.getElementById('counts');
+  cnt.innerHTML=Object.entries(COLORS).map(([k,v])=>{const n=st.bottles.filter(b=>b.color===k).length;return `<span class="${n===v[2]?'ok':'warn'}">${v[0]} ${n}/${v[2]}</span>`;}).join('　')+`　共 ${st.bottles.length}/25`;
+  document.querySelectorAll('[data-dr]').forEach(a=>a.onclick=e=>{e.preventDefault();st.refs.splice(+a.dataset.dr,1);refresh();});
+  document.querySelectorAll('[data-db]').forEach(a=>a.onclick=e=>{e.preventDefault();st.bottles.splice(+a.dataset.db,1);refresh();});
+}
+function refresh(){recompute();draw();drawMini();tables();save();}
+
+// ---- UI ----
+const sel=document.getElementById('refSel');REFS.forEach((r,i)=>{const o=document.createElement('option');o.value=i;o.textContent=r[0];sel.appendChild(o);});
+const refBtn=document.getElementById('refMode');
+refBtn.onclick=()=>{mode='ref';refBtn.classList.add('on');colorBtns();};
+const cdiv=document.getElementById('colors');
+function colorBtns(){cdiv.innerHTML='';Object.entries(COLORS).forEach(([k,v],i)=>{const b=document.createElement('button');b.innerHTML=`<span class="sw" style="background:${v[1]}"></span>${i+1} ${v[0]}`;if(mode==='bottle'&&color===k)b.classList.add('on');b.onclick=()=>{mode='bottle';color=k;refBtn.classList.remove('on');colorBtns();};cdiv.appendChild(b);});}
+colorBtns();
+document.getElementById('file').onchange=e=>{const f=e.target.files[0];if(!f)return;const rd=new FileReader();rd.onload=()=>{
+  // downscale to keep localStorage small
+  const tmp=new Image();tmp.onload=()=>{const s=Math.min(1,2400/Math.max(tmp.width,tmp.height));const c=document.createElement('canvas');c.width=tmp.width*s;c.height=tmp.height*s;c.getContext('2d').drawImage(tmp,0,0,c.width,c.height);
+    st={refs:[],bottles:[],img:c.toDataURL('image/jpeg',0.85)};view.fitted=false;img.src=st.img;};tmp.src=rd.result;};rd.readAsDataURL(f);};
+img.onload=()=>{fit();refresh();};
+let drag=null,pts=new Map();
+cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.offsetX,e.offsetY]);drag={x:e.offsetX,y:e.offsetY,vx:view.x,vy:view.y,moved:false,d0:null,s0:view.s};
+  if(pts.size===2){const [a,b]=[...pts.values()];drag.d0=Math.hypot(a[0]-b[0],a[1]-b[1]);drag.c=[(a[0]+b[0])/2,(a[1]+b[1])/2];}});
+cv.addEventListener('pointermove',e=>{if(!drag)return;pts.set(e.pointerId,[e.offsetX,e.offsetY]);
+  if(pts.size===2&&drag.d0){const [a,b]=[...pts.values()];const d=Math.hypot(a[0]-b[0],a[1]-b[1]);zoomAt(drag.c[0],drag.c[1],drag.s0*d/drag.d0/view.s);drag.moved=true;return;}
+  const dx=e.offsetX-drag.x,dy=e.offsetY-drag.y;if(Math.hypot(dx,dy)>5)drag.moved=true;if(drag.moved){view.x=drag.vx+dx;view.y=drag.vy+dy;draw();}});
+cv.addEventListener('pointerup',e=>{pts.delete(e.pointerId);if(drag&&!drag.moved&&img.width){click(e.offsetX,e.offsetY);}if(pts.size===0)drag=null;});
+function zoomAt(x,y,f){const p=toImg(x,y);view.s*=f;view.x=x-p[0]*view.s;view.y=y-p[1]*view.s;draw();}
+cv.addEventListener('wheel',e=>{e.preventDefault();zoomAt(e.offsetX,e.offsetY,e.deltaY<0?1.2:1/1.2);},{passive:false});
+function click(x,y){const p=toImg(x,y);
+  if(mode==='ref'){const r=REFS[+sel.value];st.refs=st.refs.filter(q=>q.name!==r[0]);st.refs.push({name:r[0],x:r[1],y:r[2],px:p});
+    if(+sel.value<REFS.length-1)sel.value=+sel.value+1;}
+  else st.bottles.push({color,px:p});
+  refresh();}
+document.addEventListener('keydown',e=>{const k={'1':'blue','2':'red','3':'yellow','4':'green'}[e.key];if(k){mode='bottle';color=k;refBtn.classList.remove('on');colorBtns();}
+  if(e.key==='Backspace'&&st.bottles.length&&document.activeElement.tagName!=='SELECT'){e.preventDefault();st.bottles.pop();refresh();}});
+function msg(t){document.getElementById('msg').textContent=t;}
+function exportJSON(){if(!H){msg('先完成對位（至少 4 點）');return null;}
+  const out={source:'photo',created:new Date().toISOString(),units:'m',origin:'field outer frame bottom left',measurement:'bottle base center',
+    bottles:st.bottles.map((b,i)=>({id:'Q'+String(i+1).padStart(2,'0'),color:b.color,x_m:+(b.x/100).toFixed(3),y_m:+(b.y/100).toFixed(3),x_cm:+b.x.toFixed(1),y_cm:+b.y.toFixed(1)})),
+    refs:st.refs.map(r=>({name:r.name,x_cm:r.x,y_cm:r.y,err_cm:r.err!=null?+r.err.toFixed(2):null}))};
+  return JSON.stringify(out,null,1);}
+document.getElementById('dl').onclick=()=>{const s=exportJSON();if(!s)return;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([s],{type:'application/json'}));a.download='bottles_prior.json';a.click();};
+document.getElementById('copy').onclick=()=>{const s=exportJSON();if(!s)return;navigator.clipboard.writeText(s).then(()=>msg('已複製，貼到車上的 bottles_prior.json'),()=>{document.getElementById('out').value=s;document.getElementById('out').hidden=false;msg('無法自動複製，請手動複製下方文字');});};
+let clr=0;document.getElementById('clear').onclick=()=>{if(!clr){clr=1;msg('再按一次「全部清除」確認');setTimeout(()=>clr=0,3000);return;}{clr=0;msg('');st={refs:[],bottles:[],img:null};img=new Image();img.onload=()=>{fit();refresh();};H=null;refresh();draw();}};
+window.addEventListener('resize',fit);
+load();fit();refresh();
+</script>
+</body>
+</html>
