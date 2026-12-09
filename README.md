@@ -14,11 +14,11 @@
 | `tools/c05_up.sh`、`c05_button.py`、`c05-button.service`、`probe_gpio.py` | 啟動腳本與按鈕相關工具 |
 | `PLANNER.md` | 套件說明（跟著每個版本更新） |
 
-## 版本標籤
+## 版本
 
-每一個版本是一個 commit，並打上同名的標籤（tag）：
+每一個版本是 `main` 上的一個 commit，另外有一個同名的分支 `version/vX.Y.Z` 固定指向那一版（當作版本標籤用，不要在這些分支上改東西）：
 
-| 標籤 | 重點 |
+| 版本（分支 `version/…`） | 重點 |
 |---|---|
 | `v0.1` | 第一版：格點地圖＋路線、計分板、模擬 |
 | `v0.2` | 模式 A 探索／模式 B 照片座標、鏡頭黑線校正、按鈕工具 |
@@ -28,7 +28,9 @@
 | `v0.2.5` | 鏟子撞擊範圍、轉彎成本排序、連續撞瓶、用實測速度估路線時間 |
 | `v0.2.6` | 防卡死（離線太近時脫困、4 秒看門狗）。**之後的修改都以這版為基礎，一次一個小補丁、用參數開關** |
 
-之後每出一個新版本，就新增一個 commit 和標籤（例如 `v0.2.7`）。
+之後每出一個新版本，就在 `main` 新增一個 commit，並建立分支 `version/v0.2.7` 指向它。
+
+在 GitHub 網頁上：點左上角的分支選單（顯示 `main` 的地方）就能切換到任何一版瀏覽或下載。
 
 ## 怎麼退回舊版本
 
@@ -36,38 +38,37 @@
 ```bash
 git clone https://github.com/willy950108/c05-planner.git
 cd c05-planner
-git fetch --tags
 ```
 
 **只是想拿舊版來跑（最常用、最安全）：**
 ```bash
-git tag                 # 列出所有版本
-git checkout v0.2.4     # 切到 v0.2.4 的檔案
+git branch -r                    # 列出所有版本
+git checkout origin/version/v0.2.4   # 切到 v0.2.4 的檔案
 # 裝到 Pi 後測試完，回到最新版：
 git checkout main
 ```
 
 **比較兩個版本改了什麼：**
 ```bash
-git diff v0.2.4 v0.2.6 --stat
-git diff v0.2.4 v0.2.6 -- c05_planner/c05_planner/mission.py
+git diff origin/version/v0.2.4 origin/version/v0.2.6 --stat
+git diff origin/version/v0.2.4 origin/version/v0.2.6 -- c05_planner/c05_planner/mission.py
 ```
 
 **確定舊版比較好，要讓主線退回去（保留歷史，不刪任何東西）：**
 ```bash
 git checkout main
-git revert --no-edit v0.2.4..HEAD   # 把 v0.2.4 之後的改動反向做一次
+git revert --no-edit origin/version/v0.2.4..HEAD   # 把 v0.2.4 之後的改動反向做一次
 git push
 ```
 這樣新版本的程式碼還留在歷史裡，之後想再拿回來也可以。
 
 **只想退回單一檔案：**
 ```bash
-git checkout v0.2.4 -- c05_planner/c05_planner/planner.py
+git checkout origin/version/v0.2.4 -- c05_planner/c05_planner/planner.py
 git commit -m "planner.py 退回 v0.2.4"
 ```
 
-不想用指令的話，也可以在 GitHub 網頁上點「Tags」或「Releases」，選版本後按 Code → Download ZIP 下載那一版。
+不想用指令的話，也可以在 GitHub 網頁上用分支選單切到 `version/v0.2.4`，再按 Code → Download ZIP 下載那一版。
 
 ## 裝到 Pi
 
