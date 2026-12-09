@@ -11,7 +11,7 @@ import math
 import os
 import time
 
-from .field import Field, RULES
+from .field import Field, RULES, seg_point_dist
 from .scoreboard import Scoreboard
 from .planner import Planner, Camera
 
@@ -95,6 +95,29 @@ def _solve3(A, b):
     return [M[i][3] / M[i][i] for i in range(3)]
 
 
+def load_practice_files(paths, field, merge_r=0.10):
+    """One or more practice-field photo JSONs (comma separated, or a list).
+    Bottles of the same colour within merge_r in different photos are averaged;
+    a bottle seen in only some photos is kept (it may have been hidden)."""
+    if isinstance(paths, str):
+        paths = [p.strip() for p in paths.split(",") if p.strip()]
+    paths = paths or []
+    groups, problems = [], []
+    for p in paths:
+        bs, pr = load_prior_file(p, field)
+        if not bs:
+            problems.append("%s: %s" % (p, pr))
+            continue
+        for c, x, y, label in bs:
+            g = min((g for g in groups if g[0] == c), default=None,
+                    key=lambda g: math.hypot(g[1] / g[3] - x, g[2] / g[3] - y))
+            if g is not None and math.hypot(g[1] / g[3] - x, g[2] / g[3] - y) < merge_r:
+                g[1] += x; g[2] += y; g[3] += 1
+            else:
+                groups.append([c, x, y, 1, label])
+    return [(g[0], g[1] / g[3], g[2] / g[3], g[4]) for g in groups] or None, problems
+
+
 def load_prior_file(path, field):
     """Accepts the photo tool JSON or bottle-coordinates.json.
     Returns (bottles, problems). bottles = [(color, x_m, y_m, label)]."""
@@ -139,7 +162,9 @@ class Mission:
     def __init__(self, field=None, start="left", prior_file=None, mode="auto",
                  run_time=RULES["run_time"], v_max=0.21, w_max=2.0,
                  stuck_time=5.0, replan_period=1.0, log=print, forward_only=False,
-                 cam_offset=0.06, plan_speed=0.15, plan_slack=0.10, wd_time=4.0):
+                 cam_offset=0.06, plan_speed=0.15, plan_slack=0.10, wd_time=4.0,
+                 practice_conf=0.6, practice_misses=3, layout_memory=True, practice_match_conf=0.9,
+                 near_line_hits=True, reverse_turns=True, zone_retrace=True):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file
@@ -148,8 +173,20 @@ class Mission:
         self.v_max, self.w_max = v_max, w_max
         self.stuck_time = stuck_time
         self.replan_period = replan_period
-        self.log = log
-        self.sb = Scoreboard()
+        self.log_lines = []          # every log line with run time, for the run record
+        self._log_out = log
+        self.log = self._log
+        self.trace = []              # [t, x, y, yaw_deg, v, w, target, score] every 0.25 s
+        self.sb = Scoreboard(practice_misses=practice_misses)
+        self.practice_conf = practice_conf
+        self.layout_memory, self.practice_match_conf = layout_memory, practice_match_conf
+        self.layouts = None
+        self.near_line_hits = near_line_hits   # relaxed last-35-cm run at bottles next to lines
+        # reversing (only when forward_only=False, i.e. the Guard accepts linear.x < 0)
+        self.reverse_turns, self.zone_retrace = reverse_turns, zone_retrace
+        self.zone_trail, self.retrace = [], None
+        self.dist_since_fix = 0.0
+        self._last_xy = None
         self.cam = Camera(offset=cam_offset)
         self.forward_only = forward_only     # team Guard rejects linear.x < 0
         # route time estimate uses the MEASURED dynamics, not the caps: on the real
@@ -191,7 +228,44 @@ class Mission:
         bottles, problems = (None, ["mode=explore"])
         if self.req_mode in ("auto", "prior"):
             bottles, problems = load_prior_file(self.prior_file, self.f)
-        if bottles:
+        if self.req_mode == "practice":
+            # practice-field photo(s) as a SOFT prior: the referees move ~1/3
+            # of the bottles, so every bottle must be confirmed by the camera
+            # and is dropped quickly when its spot is in view and empty
+            groups = [g for g in str(self.prior_file or "").split(";") if g.strip()]
+            pb, problems = (None, ["no file"])
+            if len(groups) >= 2 and self.layout_memory:
+                lays = []
+                for g in groups:
+                    lb, pr = load_practice_files(g, self.f)
+                    if lb:
+                        lays.append(lb)
+                    else:
+                        problems.append(pr)
+                if len(lays) >= 2:
+                    from .layouts import LayoutMemory
+                    self.mode = "C-practice"
+                    self.layouts = LayoutMemory(self, lays)
+                    self.layouts.precompute(lambda: self.pl.solve(
+                        self.start_pose, self._plan_time(self.run_time), explore=True, budget_s=0.8))
+                    self.layouts.install_blend()
+                    self.log("layout memory: %d layouts, routes precomputed" % len(lays))
+                elif lays:
+                    pb = lays[0]
+            elif groups:
+                pb, problems = load_practice_files(groups[0], self.f)
+            if self.mode == "C-practice":
+                pass
+            elif pb:
+                self.mode = "C-practice"
+                for c, x, y, label in pb:
+                    self.sb.add_prior(c, x, y, self.practice_conf, "practice", label)
+                self.log("practice prior: %d bottles%s" % (len(pb), (" warnings %s" % problems) if problems else ""))
+            else:
+                self.log("practice files unusable (%s) -> Mode A" % problems)
+        if self.mode == "C-practice":
+            pass
+        elif bottles:
             self.mode = "B-prior"
             for c, x, y, label in bottles:
                 self.sb.add_prior(c, x, y, 0.95, "photo", label)
@@ -292,6 +366,7 @@ class Mission:
         self.corr[1] += dy
         self.corr[2] += dth
         self.line_fixes += 1
+        self.dist_since_fix = 0.0
         return True
 
     def _rng(self):
@@ -325,10 +400,28 @@ class Mission:
                     self.ir_fixes += 1
             self.ir_prev[i] = bool(st)
 
+    def observe_armed(self, now, pose, detections=()):
+        """Camera frames while standing in the start zone before the start
+        button: fill the scoreboard and, with several remembered layouts,
+        pick the matching one (and its precomputed route) before moving."""
+        if self.state != "armed":
+            return
+        dets = []
+        for d in detections:
+            d = dict(d)
+            d.setdefault("r", math.hypot(d["x"] - pose[0], d["y"] - pose[1]))
+            dets.append(d)
+        self.sb.update_detections(dets, now, lambda x, y: self.cam.reliable(pose, x, y))
+        if self.layouts is not None:
+            self.layouts.update(True)
+
     def run_start(self, now):
         self.t0 = now - self.time_offset
         self.state = "running"
         self.dirty = True
+        if self.layouts is not None and self.layouts.chosen is not None and self.route:
+            # matched while standing still: drive off on the precomputed route
+            self._apply_route(self.route, now, self.start_pose)
 
     def restart(self, now, start=None, bottles_reset=False):
         """Second attempt after going out: the robot is back in a start zone,
@@ -362,6 +455,8 @@ class Mission:
         self.recover_until = None
         self.wd_anchor = self.wd_until = None
         self.plan_pending_since = None
+        self.trace = []
+        self.retrace, self.zone_trail = None, []
         self.t0 = now - elapsed
         self.state = "running"
         self.dirty = True
@@ -392,7 +487,41 @@ class Mission:
             v, w = 0.0, 0.0
         if self.state != "running":
             return v, w
-        return self._watchdog(now, pose, v, w)
+        v, w = self._watchdog(now, pose, v, w)
+        try:
+            self._record(now, self.corrected(pose), v, w)
+        except Exception:
+            pass
+        return v, w
+
+    def _log(self, msg):
+        t = None if getattr(self, "t0", None) is None else round(getattr(self, "_now", 0.0) - self.t0, 2)
+        self.log_lines.append((t, msg))
+        self._log_out(msg)
+
+    def _record(self, now, pose, v, w):
+        if self.trace and now - self._trace_t < 0.25:
+            return
+        self._trace_t = now
+        tg = self.target
+        self.trace.append([round(now - (self.t0 or 0.0), 2), round(pose[0], 3), round(pose[1], 3),
+                           round(math.degrees(pose[2]), 1), round(v, 3), round(w, 3),
+                           None if tg is None else [tg.kind, tg.color, round(tg.x, 2), round(tg.y, 2)],
+                           self.sb.score()])
+
+    def run_record(self):
+        """Everything needed to review / tune a run afterwards (saved by the node)."""
+        lm = self.layouts
+        return {"mode": self.mode, "start": self.start_name, "attempt": getattr(self, "attempt", 1),
+                "params": {k: getattr(self, k, None) for k in (
+                    "v_max", "w_max", "forward_only", "plan_speed", "plan_slack", "wd_time",
+                    "near_line_hits", "reverse_turns", "zone_retrace", "layout_memory")},
+                "planner": {k: getattr(self.pl, k, None) for k in (
+                    "yellow_bonus", "explore_discount", "hit_overhead", "max_attempts", "circle_keepout")},
+                "layout": None if lm is None else {"chosen": lm.chosen, "scores": lm.scores},
+                "status": self.status(self._now if hasattr(self, "_now") else None),
+                "events": self.sb.events, "log": self.log_lines, "trace": self.trace,
+                "watchdog_escapes": getattr(self, "wd_count", 0), "line_fixes": self.line_fixes}
 
     def _watchdog(self, now, raw, v, w):
         # progress is measured on raw odometry: the line correction can shift
@@ -480,6 +609,9 @@ class Mission:
         if self.state != "running":
             return 0.0, 0.0
         pose = self.corrected(pose)
+        if self._last_xy is not None:
+            self.dist_since_fix += math.hypot(pose[0] - self._last_xy[0], pose[1] - self._last_xy[1])
+        self._last_xy = (pose[0], pose[1])
         self.last_pose = pose
         tl = self.time_left(now)
         if tl <= 0:
@@ -498,6 +630,8 @@ class Mission:
         self.sb.update_detections(dets, now,
                                   lambda x, y: self.cam.reliable(pose, x, y))
         self.sb.tick(now)
+        if self.layouts is not None and self.layouts.update(False):
+            self.dirty = True
         if [(b.id, b.state) for b in self.sb.bottles] != before:
             self.dirty = True
 
@@ -516,6 +650,12 @@ class Mission:
                     self.next_leg = (nxt, self._plan_path((b.x, b.y, pose[2]), nxt))
             if (d < 0.10 or self._in_plow(pose, b)) and b.state in ("upright", "expected"):
                 self.sb.mark_hit(b, now)
+                if self.zone_retrace and not self.forward_only and self.f.in_zone(pose[0], pose[1]) \
+                        and len(self.zone_trail) >= 2:
+                    # back out the way we came in, then carry on
+                    pre = getattr(self, "_pre_zone", None)
+                    self.retrace = list(reversed(self.zone_trail)) + ([pre] if pre else [])
+                    self.log("zone retrace: backing out along %d remembered points" % len(self.retrace))
                 self.target = None
                 through = getattr(self, "path_through", None)
                 if through is not None and len(self.route) > 1 and self.route[1] is through and self.path:
@@ -536,6 +676,20 @@ class Mission:
                 self.target = None
                 self.dirty = True
 
+        self._now = now
+        # obstacle-zone route memory: remember how we drove in
+        if self.zone_retrace and not self.forward_only:
+            if self.f.in_zone(pose[0], pose[1]):
+                if not self.zone_trail or math.hypot(pose[0] - self.zone_trail[-1][0],
+                                                     pose[1] - self.zone_trail[-1][1]) > 0.03:
+                    self.zone_trail.append((pose[0], pose[1]))
+            elif self.retrace is None:
+                self.zone_trail = []
+                self._pre_zone = (pose[0], pose[1])
+            if self.retrace is not None:
+                cmd = self._retrace_step(pose)
+                if cmd is not None:
+                    return cmd
         # recovery (anti-stuck) has priority
         if self.recover_until is not None:
             if now < self.recover_until[0]:
@@ -753,8 +907,54 @@ class Mission:
                 return cur
         return pts
 
+    def pose_uncertainty(self):
+        """Rough 1-sigma-ish position error (m): small right after a camera
+        line fix, grows with distance driven; full margin when the line
+        correction is off or has never fixed."""
+        if getattr(self, "line_disabled", False) or self.line_fixes == 0:
+            return self.f.seg_margin
+        return min(self.f.seg_margin, 0.02 + 0.04 * getattr(self, "dist_since_fix", 0.0))
+
+    def _near_line_ok(self, x, y, u):
+        """Relaxed check for the last few cm to a bottle: the rules only call
+        it out when the whole robot crosses, so the CENTRE just has to stay u
+        away from every line (u = current pose uncertainty)."""
+        if not (0.02 < x < self.f.W - 0.02 and 0.02 < y < self.f.H - 0.02):
+            return False
+        need = self.f.lhw + u
+        for sx in self.f.segments.values():
+            if seg_point_dist(x, y, *sx) < need:
+                return False
+        cx, cy, r = self.f.circle
+        return math.hypot(x - cx, y - cy) > r + 0.05
+
+    def _final_approach(self, pose):
+        """Straight run at a bottle that the normal margin keeps us from
+        reaching (bottle close to a line). None if not applicable."""
+        t = self.target
+        if not self.near_line_hits or t is None or t.kind != "bottle":
+            return None
+        x, y, yaw = pose
+        d = math.hypot(t.x - x, t.y - y)
+        if d > 0.35 or d < 0.02:
+            return None
+        if self.f.clearance(t.x, t.y) > 0:
+            return None         # bottle not near a line: normal path does it
+        u = self.pose_uncertainty()
+        hx, hy = (t.x - x) / d, (t.y - y) / d
+        steps = int((d + 0.06) / 0.02) + 1
+        if not all(self._near_line_ok(x + hx * 0.02 * k, y + hy * 0.02 * k, u) for k in range(steps + 1)):
+            return None
+        err = wrap(math.atan2(hy, hx) - yaw)
+        if abs(err) > 0.6:
+            return 0.0, math.copysign(self._turn_rate(abs(err)), err)
+        return 0.10 * max(0.3, math.cos(err)), max(-self.w_max, min(self.w_max, 2.5 * err))
+
     def _follow(self, now, pose):
         x, y, yaw = pose
+        fa = self._final_approach(pose)
+        if fa is not None:
+            return fa
         if self.target is not None and not self.path:
             err = wrap(math.atan2(self.target.y - y, self.target.x - x) - yaw)
             return 0.0, math.copysign(min(0.6, self._turn_rate(abs(err))), err) if abs(err) > 0.1 else 0.0
@@ -874,6 +1074,24 @@ class Mission:
                 return False
         return True
 
+    def _retrace_step(self, pose, v_rev=0.10):
+        """Drive backwards along the remembered entry path."""
+        x, y, yaw = pose
+        while self.retrace and math.hypot(self.retrace[0][0] - x, self.retrace[0][1] - y) < 0.05:
+            self.retrace.pop(0)
+        if not self.retrace or not self.f.in_zone(x, y) and len(self.retrace) <= 1:
+            self.retrace, self.zone_trail = None, []
+            self.dirty = True
+            return None
+        gx, gy = self.retrace[0]
+        back = yaw + math.pi                  # direction of motion when reversing
+        err = wrap(math.atan2(gy - y, gx - x) - back)
+        if abs(err) > 1.2:                    # trail not behind us any more: give up
+            self.retrace = None
+            self.dirty = True
+            return None
+        return -v_rev * max(0.4, math.cos(err)), max(-self.w_max, min(self.w_max, 2.0 * err))
+
     def _pivot(self, pose, err):
         """Turn on the spot toward err. The direction is checked over its whole
         sweep (IR sensors must stay off the lines) and then kept until the turn
@@ -890,6 +1108,16 @@ class Mission:
                 self.pivot_dir = sgn
                 return 0.0, sgn * self._turn_rate(span)
         self.pivot_dir = None
+        if not self.forward_only and self.reverse_turns:
+            # no room to turn: back up a little (camera can't see behind, so
+            # short and only over ground the centre may legally cover)
+            u = self.pose_uncertainty()
+            if all(self._near_line_ok(x - 0.02 * k * math.cos(yaw), y - 0.02 * k * math.sin(yaw), u)
+                   for k in range(1, 7)):
+                now = getattr(self, "_now", 0.0)
+                self.recover_until = (now + 1.0, (-0.10, 0.0))
+                self.log("reverse 10 cm: no room to turn")
+                return -0.10, 0.0
         return self._best_arc(pose)
 
     def _turn_rate(self, remaining, coast_tau=0.135, w_min=0.25):

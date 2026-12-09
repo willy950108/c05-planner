@@ -47,7 +47,7 @@ class C05Planner(Node):
     def __init__(self):
         super().__init__("c05_planner")
         p = self.declare_parameter
-        p("mode", "auto")                       # auto | explore | prior
+        p("mode", "auto")                       # auto | explore | prior | practice (soft prior, comma-separated files ok)
         p("prior_file", "~/c05/bottles_prior.json")
         p("start", "left")                      # left | right
         p("field_file", "")                     # ours or the team's c05/field.json
@@ -60,6 +60,12 @@ class C05Planner(Node):
         p("plan_speed", 0.15)                   # route time estimate: measured mean travel speed
         p("plan_slack", 0.10)                   # keep 10% of the remaining time free
         p("watchdog_s", 4.0)                    # no 5 cm of travel for this long -> forced escape
+        p("near_line_hits", True)               # v0.3: relaxed last 35 cm to bottles next to lines
+        p("reverse_turns", True)                # v0.3: back up 10 cm when no room to turn (needs forward_only false)
+        p("zone_retrace", True)                 # v0.3: back out of obstacle zones on the entry path (needs forward_only false)
+        p("layout_memory", True)                # v0.3: several practice layouts "a.json;b.json" in mode practice
+        p("planner_params", "{}")               # JSON, e.g. {"yellow_bonus": 8, "explore_discount": 0.6}
+        p("run_log_dir", "~/c05/runs")          # one JSON record per attempt
         p("pose_topic", "/odom")
         p("observations_topic", "/c05/observations")
         p("cmd_topic", "/c05/v5/cmd_vel")
@@ -84,12 +90,25 @@ class C05Planner(Node):
         self.v_max, self.w_max = g("v_max"), g("w_max")
         self.forward_only = g("forward_only")
         self.m = Mission(field=field, start=g("start"),
-                         prior_file=os.path.expanduser(g("prior_file")),
+                         prior_file=",".join(os.path.expanduser(q.strip()) for q in g("prior_file").split(",")),
                          mode=g("mode"), run_time=g("run_time"),
                          v_max=self.v_max, w_max=self.w_max,
                          forward_only=self.forward_only, cam_offset=g("camera_x"),
                          plan_speed=g("plan_speed"), plan_slack=g("plan_slack"), wd_time=g("watchdog_s"),
+                         near_line_hits=g("near_line_hits"), reverse_turns=g("reverse_turns"),
+                         zone_retrace=g("zone_retrace"), layout_memory=g("layout_memory"),
                          log=lambda s: self.get_logger().info(s))
+        try:
+            for k, val in json.loads(g("planner_params") or "{}").items():
+                tgt = self.m.pl if hasattr(self.m.pl, k) else (self.m if hasattr(self.m, k) else None)
+                if tgt is None:
+                    self.get_logger().warn("planner_params: unknown %s" % k)
+                else:
+                    setattr(tgt, k, val)
+        except ValueError as e:
+            self.get_logger().error("planner_params not JSON: %r" % (e,))
+        self.run_log_dir = os.path.expanduser(g("run_log_dir"))
+        self._prev_state = None
         self.lock = threading.Lock()
         self.odom = None
         self.odom_origin = None
@@ -334,6 +353,8 @@ class C05Planner(Node):
             if self.m.state not in ("running", "done", "stopped") or self.m.t0 is None:
                 self.get_logger().warn("restart ignored: no run has started yet")
                 return
+            if self.m.state == "running":
+                self.save_run("restart")          # keep attempt 1 before it is reset
             self.odom_origin = self.odom      # robot was put back in the start zone
             self.hist_t, self.hist_p = [], []
             self.m.restart(self.now(), start=start, bottles_reset="reset" in parts)
@@ -345,18 +366,38 @@ class C05Planner(Node):
         with self.lock:
             pose = self.field_pose()
             dets, self.dets = self.dets, []
+            if self.m.state == "armed" and pose is not None and dets:
+                self.m.observe_armed(self.now(), pose, dets)
             if self.m.state == "running" and pose is not None:
                 v, w = self.m.step(self.now(), pose, dets)
                 try:
                     self.announce_yellow(self.m.corrected(pose))
                 except Exception as e:
                     self.get_logger().warn("announce_yellow: %r" % (e,))
+        st = self.m.state
+        if self._prev_state == "running" and st != "running":
+            self.save_run("end")
+        self._prev_state = st
         if self.forward_only:
             v = max(0.0, v)
         self.cmd = (min(self.v_max, v), max(-self.w_max, min(self.w_max, w)))
         self.cmd_t = time.time()
         self.tick_dt.append(time.time() - t0)
         self.tick_dt = self.tick_dt[-100:]
+
+    def save_run(self, why):
+        """Write the run record (trace, events, log, params) for review."""
+        try:
+            os.makedirs(self.run_log_dir, exist_ok=True)
+            rec = self.m.run_record()
+            rec["saved_because"] = why
+            fn = os.path.join(self.run_log_dir, time.strftime("run_%Y%m%d_%H%M%S") +
+                              "_a%d.json" % rec.get("attempt", 1))
+            with open(fn, "w") as f:
+                json.dump(rec, f, default=str)
+            self.get_logger().info("run record saved: %s" % fn)
+        except Exception as e:
+            self.get_logger().error("save_run: %r" % (e,))
 
     def publish_cmd(self):
         """Always 20 Hz with a fresh stamp (Guard drops anything older than

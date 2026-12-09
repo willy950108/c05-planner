@@ -123,6 +123,10 @@ class Sim:
         mission.prestart()
         mission.async_plan = self.async_plan
         x, y, yaw = mission.start_pose
+        # bring-up: the camera runs ~2 s in the start zone before the button
+        if hasattr(mission, "observe_armed"):
+            for k in range(20):
+                mission.observe_armed(-2.0 + 0.1 * k, (x, y, yaw), self.detect((x, y, yaw), mission.cam))
         mission.run_start(0.0)
         t = 0.0
         v_cur = w_cur = 0.0

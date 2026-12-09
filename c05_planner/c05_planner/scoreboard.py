@@ -41,7 +41,8 @@ class Bottle:
 class Scoreboard:
     ACTIVE = ("expected", "upright", "hit_pending")
 
-    def __init__(self, rules=RULES, assoc_radius=0.20, merge_radius=0.10):
+    def __init__(self, rules=RULES, assoc_radius=0.20, merge_radius=0.10, practice_misses=3):
+        self.practice_misses = practice_misses   # in-view misses before a practice-photo bottle is dropped
         self.rules = rules
         self.bottles = []
         self.assoc_radius = assoc_radius
@@ -128,7 +129,7 @@ class Scoreboard:
             for bt in self.bottles:
                 if bt.id in used:
                     continue
-                if bt.state == "missing" and bt.source != "photo":
+                if bt.state == "missing" and bt.source not in ("photo", "practice"):
                     continue
                 if c != "fallen" and bt.color != c:
                     continue
@@ -172,6 +173,8 @@ class Scoreboard:
                 continue
             used.add(best.id)
             a = (0.08 if best.source == "photo" else (0.3 if best.seen > 2 else 0.5))
+            if best.source == "practice" and best.state == "expected":
+                a = 0.6        # practice-day position is only a hint
             best.x += a * (d["x"] - best.x)
             best.y += a * (d["y"] - best.y)
             best.seen += 1
@@ -200,7 +203,8 @@ class Scoreboard:
                 bt.misses += 1
                 if bt.state == "hit_pending" and bt.misses >= 3:
                     self._set(bt, "fallen", now, "gone after hit")
-                elif bt.state == "expected" and bt.misses >= (15 if bt.source == "photo" else 3):
+                elif bt.state == "expected" and bt.misses >= (15 if bt.source == "photo" else
+                                                             self.practice_misses if bt.source == "practice" else 3):
                     self._set(bt, "missing", now, "not at expected spot")
                 elif bt.state == "upright" and bt.misses >= (15 if bt.source == "photo" else 8):
                     # never hit by us: treat as a false/moved detection, no points
@@ -215,7 +219,7 @@ class Scoreboard:
 
     def _color_full(self, c):
         n = sum(1 for bt in self.bottles if bt.color == c and bt.state not in ("missing",)
-                and bt.source != "prior")
+                and bt.source != "prior" and not (bt.source == "practice" and bt.state == "expected"))
         return n >= self.rules["counts"].get(c, 99)
 
     def _merge_duplicates(self, now, radius=0.15):
@@ -240,8 +244,8 @@ class Scoreboard:
 
     def _absorb_prior(self, nb):
         for b in self.bottles:
-            if b.source == "prior" and b.state == "expected" and b.color == nb.color \
-                    and math.hypot(b.x - nb.x, b.y - nb.y) < 0.45:
+            if b.source in ("prior", "practice") and b.state == "expected" and b.color == nb.color \
+                    and math.hypot(b.x - nb.x, b.y - nb.y) < (0.45 if b.source == "prior" else 0.25):
                 b.state = "missing"
                 return
 
