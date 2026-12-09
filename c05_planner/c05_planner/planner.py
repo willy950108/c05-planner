@@ -237,8 +237,13 @@ class Planner:
         return self.grid.distance(a, b) / self.v
 
     def turn(self, h0, h1):
+        """Measured through the Guard: ~0.13 s lag each way, so a real turn
+        costs angle / w plus ~0.25 s; small heading changes are absorbed by
+        the smooth path for free."""
         d = abs((h1 - h0 + math.pi) % (2 * math.pi) - math.pi)
-        return d / self.w
+        if d < 0.35:
+            return 0.0
+        return d / self.w + 0.30
 
     def bottle_value(self, b):
         return self.sb.value(b.color) * b.conf

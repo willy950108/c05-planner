@@ -57,6 +57,8 @@ class C05Planner(Node):
         p("forward_only", True)                 # Guard rejects linear.x < 0
         p("ir_safe", True)                      # Guard latches on any inner-line IR hit
         p("camera_x", 0.027)                    # camera_mount_m_deg x
+        p("plan_speed", 0.15)                   # route time estimate: measured mean travel speed
+        p("plan_slack", 0.10)                   # keep 10% of the remaining time free
         p("pose_topic", "/odom")
         p("observations_topic", "/c05/observations")
         p("cmd_topic", "/c05/v5/cmd_vel")
@@ -85,6 +87,7 @@ class C05Planner(Node):
                          mode=g("mode"), run_time=g("run_time"),
                          v_max=self.v_max, w_max=self.w_max,
                          forward_only=self.forward_only, cam_offset=g("camera_x"),
+                         plan_speed=g("plan_speed"), plan_slack=g("plan_slack"),
                          log=lambda s: self.get_logger().info(s))
         self.lock = threading.Lock()
         self.odom = None

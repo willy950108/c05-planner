@@ -139,7 +139,7 @@ class Mission:
     def __init__(self, field=None, start="left", prior_file=None, mode="auto",
                  run_time=RULES["run_time"], v_max=0.21, w_max=2.0,
                  stuck_time=5.0, replan_period=1.0, log=print, forward_only=False,
-                 cam_offset=0.06):
+                 cam_offset=0.06, plan_speed=0.15, plan_slack=0.10):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file
@@ -152,7 +152,12 @@ class Mission:
         self.sb = Scoreboard()
         self.cam = Camera(offset=cam_offset)
         self.forward_only = forward_only     # team Guard rejects linear.x < 0
-        self.pl = Planner(self.f, self.sb, self.cam, v=v_max * 0.9, w=w_max * 0.8)
+        # route time estimate uses the MEASURED dynamics, not the caps: on the real
+        # car the mean speed stays ~0.13 m/s even with v_max 0.22 (turn lag,
+        # coast, alignment), so a higher cap must not make the route longer.
+        self.plan_speed, self.plan_slack = plan_speed, plan_slack
+        self.pl = Planner(self.f, self.sb, self.cam, v=min(v_max * 0.9, plan_speed),
+                          w=min(w_max * 0.8, 0.8), hit_overhead=0.8)
         self.state = "init"
         self.mode = None
         self.route = []
@@ -200,7 +205,7 @@ class Mission:
             for z in self.f.zones:
                 x0, y0, x1, y1 = z["bounds"]
                 self.sb.add_prior("green", (x0 + x1) / 2, (y0 + y1) / 2, 0.5, "prior", "zone " + z["name"])
-        self.route = self.pl.solve(self.start_pose, self.run_time - 1.0,
+        self.route = self.pl.solve(self.start_pose, self._plan_time(self.run_time),
                                    explore=True, budget_s=1.5)
         self.state = "armed"
         self.log("ARMED mode=%s route=%d nodes est %.1f pts in %.1f s" % (
@@ -404,10 +409,17 @@ class Mission:
                     self.leg_request = (nxt, (b.x, b.y, pose[2]))
                 else:
                     self.next_leg = (nxt, self._plan_path((b.x, b.y, pose[2]), nxt))
-            if d < 0.10 and b.state in ("upright", "expected"):
+            if (d < 0.10 or self._in_plow(pose, b)) and b.state in ("upright", "expected"):
                 self.sb.mark_hit(b, now)
                 self.target = None
-                if self.next_leg and self.next_leg[1]:
+                through = getattr(self, "path_through", None)
+                if through is not None and len(self.route) > 1 and self.route[1] is through and self.path:
+                    # the path already curves through the bottle toward the next one
+                    self.target = through
+                    self.route = self.route[1:]
+                    self.path_through = None
+                    self.last_replan = now
+                elif self.next_leg and self.next_leg[1]:
                     # flow straight into the next leg; full re-plan happens later
                     self.target, self.path = self.next_leg[0], list(self.next_leg[1])
                     self.route = self.route[1:]
@@ -476,8 +488,12 @@ class Mission:
             return
         self._apply_route(self._compute_route(pose, tl), now, pose)
 
+    def _plan_time(self, tl):
+        """Time the route may fill: keep a slack so the planned route really finishes."""
+        return max(0.0, tl * (1.0 - self.plan_slack) - 1.0)
+
     def _compute_route(self, pose, tl):
-        route = self.pl.solve(pose, tl, explore=True, budget_s=0.15)
+        route = self.pl.solve(pose, self._plan_time(tl), explore=True, budget_s=0.15)
         if not route:
             # nothing fits the estimate: still go for the closest bottle instead
             # of spinning (the time estimate is conservative)
@@ -515,14 +531,15 @@ class Mission:
         t0 = time.time()
         route = self._compute_route(pose, tl)
         p0 = self.last_pose or pose
-        path = self._plan_path(p0, route[0]) if route else None
+        path = self._plan_path(p0, route[0], route[1] if len(route) > 1 else None) if route else None
+        through = self._through_candidate if route else None
         self.solve_ms = int(1000 * (time.time() - t0))
         with lock:
             if self.state == "running":
-                self._apply_route(route, now, self.last_pose or pose, path)
+                self._apply_route(route, now, self.last_pose or pose, path, through)
         return True
 
-    def _apply_route(self, route, now, pose, path=None):
+    def _apply_route(self, route, now, pose, path=None, through=None):
         cur = self.target
         self.last_replan = now
         self.dirty = False
@@ -542,13 +559,15 @@ class Mission:
         # a path computed a moment ago is fine if its start is still close
         if path and math.hypot(path[0][0] - pose[0], path[0][1] - pose[1]) < 0.10:
             self.path = list(path)
+            self.path_through = through
         elif self.async_plan:
             # never search in the control tick: start toward the target and let
             # the background planner deliver the real path a moment later
             self.path = []                  # turn toward it until the path arrives
             self.path_request = (new, pose)
         else:
-            self.path = self._plan_path(pose, new) or []
+            self.path = self._plan_path(pose, new, route[1] if len(route) > 1 else None) or []
+            self.path_through = self._through_candidate
 
     @staticmethod
     def _same(a, b):
@@ -558,8 +577,29 @@ class Mission:
             return a.ref is b.ref
         return a.ref == b.ref
 
-    def _plan_path(self, pose, node):
+    def _in_plow(self, pose, b, half=0.09):
+        """Bottle inside the plow band in front of the robot: counts as a hit,
+        no need to line the robot centre up with the bottle (plow ~24 cm)."""
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        dx, dy = b.x - pose[0], b.y - pose[1]
+        fx, ly = c * dx + s * dy, -s * dx + c * dy
+        return -0.02 < fx < self.f.fp[0] + 0.035 and abs(ly) < half
+
+    def _plan_path(self, pose, node, nxt=None):
+        """Path to node. For a bottle with a known next target, try one smooth
+        curve that passes THROUGH the bottle (within 5 cm) and carries on to
+        the next target, so the robot hits while passing instead of stopping
+        and turning at every bottle."""
         p = self.pl.path_to(pose, node)
+        self._through_candidate = None
+        if p and nxt is not None and node.kind == "bottle" and len(p) >= 2:
+            p2 = self.pl.grid.path((node.x, node.y), (nxt.x, nxt.y))
+            if p2 and len(p2) >= 2:
+                comb = self._smooth_path(pose, list(p) + list(p2[1:]))
+                dmin = min(math.hypot(q[0] - node.x, q[1] - node.y) for q in comb)
+                if dmin < 0.05 and comb is not p:
+                    self._through_candidate = nxt
+                    return comb
         if p and len(p) >= 2:
             p = self._smooth_path(pose, p)
         if p and node.kind == "bottle" and len(p) >= 2:
@@ -677,7 +717,7 @@ class Mission:
                 self.dirty = True
         return v, w
 
-    def _smooth(self, pose, L=0.18, a_lat=0.35):
+    def _smooth(self, pose, L=0.20, a_lat=0.5):
         x, y, yaw = pose
         rem, px, py = L, x, y
         cx, cy = self.path[-1]
