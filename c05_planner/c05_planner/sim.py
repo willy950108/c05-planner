@@ -26,7 +26,8 @@ def point_in_rect(px, py, x, y, yaw, fp, pad):
 class Sim:
     def __init__(self, bottles, field=None, seed=0, det_p=0.85, noise=0.02,
                  knock_p=0.92, odom_noise=0.0, ir_mode="off", line_corr=False,
-                 cam_bias=(0.0, 0.0, 0.0), async_plan=False, far_dets=False, start_err=(0.0, 0.0, 0.0)):
+                 cam_bias=(0.0, 0.0, 0.0), async_plan=False, far_dets=False, start_err=(0.0, 0.0, 0.0),
+                 det_range=2.35, det_half=0.6):
         self.f = field or Field()
         self.rng = random.Random(seed)
         self.bottles = [SimBottle(*b) for b in bottles]
@@ -38,6 +39,7 @@ class Sim:
         self.async_plan = async_plan   # emulate the ROS node's background planner
         self.far_dets = far_dets       # emulate the real vision: far, noisy, duplicated boxes
         self.start_err = start_err     # true start pose - nominal (hand placement), m, m, rad
+        self.det_range, self.det_half = det_range, det_half   # far_dets: max range (m), half angle (rad)
 
     def detect(self, pose, cam):
         out = []
@@ -46,7 +48,7 @@ class Sim:
                 r = math.hypot(b.x - pose[0], b.y - pose[1])
                 a = math.atan2(b.y - pose[1], b.x - pose[0]) - pose[2]
                 a = (a + math.pi) % (2 * math.pi) - math.pi
-                if 0.3 < r < 2.35 and abs(a) < 0.6:
+                if 0.3 < r < self.det_range and abs(a) < self.det_half:
                     for _ in range(2 if self.rng.random() < 0.2 else 1):   # duplicate boxes
                         sd = 0.02 + 0.06 * r
                         out.append({"color": "fallen" if b.fallen else b.color,

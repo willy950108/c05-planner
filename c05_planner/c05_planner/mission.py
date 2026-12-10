@@ -181,7 +181,10 @@ class Mission:
                  near_line_hits=True, reverse_turns=True, zone_retrace=True, manual_layout=True,
                  start_placement="ruler", rotate_odom=True,
                  target_lock=True, opportunistic=True, no_spin=True, corner_giveup=3.0, endgame_s=15.0,
-                 corner_approach=False, line_max_yaw_deg=20.0):
+                 corner_approach=False, line_max_yaw_deg=20.0,
+                 field_clamp=True, cap_merge=True, far_range=0.0, reassoc_missing=True,
+                 glance=True, glance_deg=40.0, glance_min_cells=20, glance_gap=6.0, scan_mid=True,
+                 confirm_fallen=True, revisit_unconfirmed=False, collateral=True):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file
@@ -195,6 +198,24 @@ class Mission:
         self.log = self._log
         self.trace = []              # [t, x, y, yaw_deg, v, w, target, score] every 0.25 s
         self.sb = Scoreboard(practice_misses=practice_misses)
+        # v0.3.3 (run 23): detections outside the field, colour caps, far tracks
+        self.sb.field_wh = (self.f.W, self.f.H) if field_clamp else None
+        self.sb.cap_merge = cap_merge
+        self.sb.reassoc_missing = reassoc_missing
+        self.sb.confirm_fallen = confirm_fallen
+        self.sb.revisit_unconfirmed = revisit_unconfirmed
+        self.sb.far_range = far_range
+        # v0.3.3: glance sideways at unseen ground while driving; optional mid-field scans
+        self.glance, self.glance_deg, self.glance_min_cells, self.glance_gap = \
+            glance, glance_deg, glance_min_cells, glance_gap
+        self.scan_mid = scan_mid
+        self.scan_points = [[1.80, 0.40, False], [1.80, 1.60, False]]
+        self._glance = None
+        self._last_glance = -99.0
+        # v0.3.3 (run 29): bottles lost right after our footprint brushed them = knocked, not missing
+        self._recent = []
+        self.sb.touched_fn = self._touched if collateral else None
+        self.glances = 0
         self.practice_conf = practice_conf
         self.layout_memory, self.practice_match_conf = layout_memory, practice_match_conf
         self.layouts = None
@@ -728,6 +749,10 @@ class Mission:
             return 0.0, 0.0
 
         # perception -> scoreboard
+        if not self._recent or now - self._recent[-1][0] >= 0.1:
+            self._recent.append((now, pose[0], pose[1], pose[2]))
+            while self._recent and now - self._recent[0][0] > 12.0:
+                self._recent.pop(0)
         before = [(b.id, b.state) for b in self.sb.bottles]
         self.pl.cov.mark(pose)
         dets = []
@@ -756,7 +781,8 @@ class Mission:
                     self.leg_request = (nxt, (b.x, b.y, pose[2]))
                 else:
                     self.next_leg = (nxt, self._plan_path((b.x, b.y, pose[2]), nxt))
-            live = ("upright", "expected") + (("missing",) if self.sb.missing_candidates else ())
+            live = ("upright", "expected") + (("missing",) if self.sb.missing_candidates else ()) \
+                + (("fallen",) if self.sb.revisit_unconfirmed and getattr(b, "assumed", False) else ())
             # v0.3.2 D: close to the target for corner_giveup s without a hit -> give up on it
             if d < 0.30 and b.state in live and self.corner_giveup > 0:
                 if getattr(self, "_near_since", None) is None or self._near_ref is not b:
@@ -864,13 +890,93 @@ class Mission:
         if self.target is None or self.dirty or now - self.last_replan > self.replan_period:
             self._replan(now, pose, tl)
 
-        v, w = self._follow(now, pose)
+        g = self._glance_step(now, pose, tl) if (self.glance or self.scan_mid) else None
+        v, w = g if g is not None else self._follow(now, pose)
         if self.forward_only and v < 0:
             v = 0.0
         self.hist.append((now, pose[0], pose[1], v, pose[2]))
         return v, w
 
     # ---------------------------------------------------------------- helpers
+    def _touched(self, b, pad=0.06):
+        """True if the robot footprint (+pad for pose error) covered the bottle
+        in the last 12 s."""
+        f, bk, hw = self.f.fp
+        for _, x, y, yaw in self._recent:
+            dx, dy = b.x - x, b.y - y
+            if dx * dx + dy * dy > 0.25:
+                continue
+            c, s_ = math.cos(yaw), math.sin(yaw)
+            lx, ly = c * dx + s_ * dy, -s_ * dx + c * dy
+            if -bk - pad <= lx <= f + pad and abs(ly) <= hw + pad:
+                return True
+        return False
+
+    def _glance_gain(self, pose, h):
+        """Unseen cells the camera would see at heading h but not at the current heading."""
+        cov = self.pl.cov
+        here = set(cov.view_cells((pose[0], pose[1], pose[2])))
+        return sum(1 for k in cov.view_cells((pose[0], pose[1], h)) if not cov.seen[k] and k not in here)
+
+    def _glance_step(self, now, pose, tl):
+        """v0.3.3: while driving past unseen ground (typically along a wall),
+        turn the camera 30-45 deg toward it for about a second, then let the
+        path follower turn back. scan_mid adds one wider look at each
+        mid-field point. Returns a command while a glance runs, else None."""
+        x, y, yaw = pose
+        gl = self._glance
+        if gl is not None:
+            err = wrap(gl["goal"] - yaw)
+            if gl["hold"] is None and (abs(err) < 0.08 or now > gl["deadline"]):
+                gl["hold"] = now + 0.25
+            if gl["hold"] is not None:
+                if now >= gl["hold"]:
+                    self._glance = None
+                    self._last_glance = now
+                    if self.target is not None:      # fresh path from the new heading
+                        if self.async_plan:
+                            self.path_request = (self.target, pose)
+                        else:
+                            self.path = self._plan_path(pose, self.target) or self.path
+                    return None
+                return 0.0, 0.0
+            w = math.copysign(min(self.w_max, self._turn_rate(abs(err))), err)
+            if self._arc_safe(pose, 0.05, w):
+                return 0.05, w
+            sg = 1 if err > 0 else -1
+            if all(self.f.pose_ok(x, y, yaw + sg * 0.1 * k) for k in range(int(abs(err) / 0.1) + 2)):
+                return 0.0, w
+            self._glance, self._last_glance = None, now      # no room: skip this glance
+            return None
+        if self.target is None or tl < 8.0 or self.sb.unseen_count() <= 0:
+            return None
+        if self.target.kind == "bottle" and math.hypot(self.target.x - x, self.target.y - y) < 0.45:
+            return None     # never during a final approach
+        if self.f.clearance(x, y) < 0.05:
+            return None
+        cands = []
+        if self.scan_mid:
+            for sp in self.scan_points:
+                if not sp[2] and math.hypot(sp[0] - x, sp[1] - y) < 0.35:
+                    sp[2] = True
+                    cands = [math.radians(a) * sg for a in (45, 70, 100, 130) for sg in (1, -1)]
+                    break
+        if not cands:
+            if not self.glance or now - self._last_glance < self.glance_gap:
+                return None
+            cands = [math.radians(a) * sg for a in (self.glance_deg - 10, self.glance_deg) for sg in (1, -1)]
+        best = max(cands, key=lambda a: (self._glance_gain(pose, yaw + a), -abs(a)))
+        gain = self._glance_gain(pose, yaw + best)
+        if gain < self.glance_min_cells:
+            if len(cands) > 4:
+                self._last_glance = now
+            return None
+        self.glances += 1
+        self._glance = {"goal": wrap(yaw + best), "hold": None,
+                        "deadline": now + abs(best) / max(0.3, self.w_max) + 0.6}
+        self.log("glance %+.0f deg at (%.2f, %.2f): %d unseen cells" % (math.degrees(best), x, y, gain))
+        return self._glance_step(now, pose, tl)
+
     def _replan(self, now, pose, tl):
         if self.async_plan:
             # the ROS node runs plan_worker() in a background thread; the
@@ -955,7 +1061,8 @@ class Mission:
             return
         new = route[0]
         if self.target_lock and cur is not None and cur.kind == "bottle" and not self._same(cur, new):
-            live = ("upright", "expected") + (("missing",) if self.sb.missing_candidates else ())
+            live = ("upright", "expected") + (("missing",) if self.sb.missing_candidates else ()) \
+                + (("fallen",) if self.sb.revisit_unconfirmed and getattr(cur.ref, "assumed", False) else ())
             if cur.ref.state in live and cur.ref.attempts < self.pl.max_attempts:
                 keep = now - getattr(self, "last_switch", -99.0) < self.lock_min_s
                 if not keep and new.kind == "bottle":
@@ -1430,7 +1537,7 @@ class Mission:
                   "corr": [round(self.corr[0], 3), round(self.corr[1], 3), round(math.degrees(self.corr[2]), 2)],
                   "line_fixes": self.line_fixes, "line_disabled": getattr(self, "line_disabled", False),
                   "solve_ms": self.solve_ms, "tracks": len(self.sb.bottles),
-                  "watchdog_escapes": getattr(self, "wd_count", 0),
+                  "watchdog_escapes": getattr(self, "wd_count", 0), "glances": self.glances,
                   "time_left": None if (self.t0 is None or now is None) else round(self.time_left(now), 1),
                   "target": None if self.target is None else {
                       "kind": self.target.kind, "x": round(self.target.x, 3), "y": round(self.target.y, 3),

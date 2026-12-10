@@ -73,6 +73,18 @@ class C05Planner(Node):
         p("corner_giveup", 3.0)                 # v0.3.2 D: s within 30 cm of a target without a hit (0 = off)
         p("endgame_s", 15.0)                    # v0.3.2 E: last s without trips > 1.5 m (0 = off)
         p("line_max_yaw_deg", 20.0)             # v0.3.2: total camera heading fix allowed (was 8)
+        p("field_clamp", True)                  # v0.3.3: pull detections just outside the field in, drop far-out ones
+        p("confirm_fallen", True)               # v0.3.3: timed-out hits stay unconfirmed (no red bonus until seen down)
+        p("revisit_unconfirmed", False)         # v0.3.3: go back for unconfirmed bottles (sim: costs points)
+        p("collateral", True)                   # v0.3.3: lost right after we brushed it = knocked (unconfirmed), not missing
+        p("reassoc_missing", True)              # v0.3.3: re-sighting near a missing/hit track = same bottle
+        p("cap_merge", True)                    # v0.3.3: colour over its rule count -> merge/drop weakest track
+        p("far_range", 0.0)                     # v0.3.3: >0: detections 1.3..far_range m may start tracks
+        p("glance", True)                       # v0.3.3: look 30-40 deg sideways at unseen ground (~1 s)
+        p("glance_deg", 40.0)
+        p("glance_min_cells", 20)               # unseen 10x10 cm cells needed to glance
+        p("glance_gap", 6.0)                    # s between glances
+        p("scan_mid", True)                     # v0.3.3: one wider look at (1.8,0.4) and (1.8,1.6)
         p("manual_layout", True)                # v0.3.1: choose layout A/B/C by hand before start (button / UDP "layout next")
         p("planner_params", "{}")               # JSON, e.g. {"yellow_bonus": 8, "explore_discount": 0.6}
         p("run_log_dir", "~/c05/runs")          # one JSON record per attempt
@@ -112,6 +124,9 @@ class C05Planner(Node):
                          target_lock=g("target_lock"), no_spin=g("no_spin"), opportunistic=g("opportunistic"),
                          corner_approach=g("corner_approach"), corner_giveup=g("corner_giveup"),
                          endgame_s=g("endgame_s"), line_max_yaw_deg=g("line_max_yaw_deg"),
+                         field_clamp=g("field_clamp"), reassoc_missing=g("reassoc_missing"), confirm_fallen=g("confirm_fallen"), revisit_unconfirmed=g("revisit_unconfirmed"), collateral=g("collateral"), cap_merge=g("cap_merge"), far_range=g("far_range"),
+                         glance=g("glance"), glance_deg=g("glance_deg"), glance_min_cells=g("glance_min_cells"),
+                         glance_gap=g("glance_gap"), scan_mid=g("scan_mid"),
                          log=lambda s: self.get_logger().info(s))
         try:
             for k, val in json.loads(g("planner_params") or "{}").items():

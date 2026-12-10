@@ -257,8 +257,7 @@ class Planner:
         if cells:
             val += self._per_cell * len(cells)
         reds = sum(1 for n in nodes if n.kind == "bottle" and n.color == "red")
-        reds_done = sum(1 for b in self.sb.bottles if b.color == "red" and b.state == "fallen"
-                        and not getattr(b, "counted_before", False))
+        reds_done = self.sb.reds_done_for_plan()
         if reds and reds_done + reds >= self.sb.rules["counts"]["red"]:
             val += self.sb.rules["red_bonus"] * min(
                 [n.ref.conf for n in nodes if n.kind == "bottle" and n.color == "red"] + [1.0])
@@ -288,8 +287,7 @@ class Planner:
         # when every remaining red is in reach of the all-red bonus
         endgame = getattr(self, "endgame", False)
         if endgame:
-            reds_done = sum(1 for b in self.sb.bottles if b.color == "red" and b.state == "fallen"
-                            and not getattr(b, "counted_before", False))
+            reds_done = self.sb.reds_done_for_plan()
             reds_live = sum(1 for b in self.sb.targets() if b.color == "red" and b.attempts < self.max_attempts)
             bonus_open = reds_done + reds_live >= self.sb.rules["counts"]["red"]
         for b in self.sb.targets():
