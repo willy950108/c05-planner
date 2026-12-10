@@ -43,6 +43,10 @@ class Scoreboard:
 
     def __init__(self, rules=RULES, assoc_radius=0.20, merge_radius=0.10, practice_misses=3):
         self.practice_misses = practice_misses   # in-view misses before a practice-photo bottle is dropped
+        # v0.3.2 (runs 13-20): stricter 'missing'
+        self.strict_missing = True       # missing only after missing_time s continuously in view, unseen
+        self.missing_time = 1.5
+        self.missing_candidates = True   # a missing photo bottle stays a low-value target
         self.rules = rules
         self.bottles = []
         self.assoc_radius = assoc_radius
@@ -86,7 +90,8 @@ class Scoreboard:
         return n
 
     def targets(self):
-        return [b for b in self.bottles if b.state in ("expected", "upright")]
+        return [b for b in self.bottles if b.state in ("expected", "upright") or (
+            self.missing_candidates and b.state == "missing" and b.source in ("photo", "practice"))]
 
     def attempt_score(self):
         """Points of the current attempt (rules: the second attempt starts from 0)."""
@@ -179,6 +184,7 @@ class Scoreboard:
             best.y += a * (d["y"] - best.y)
             best.seen += 1
             best.misses = 0
+            best.miss_t0 = None
             best.last_seen = now
             if best.state == "missing":
                 best.conf = 1.0
@@ -201,6 +207,21 @@ class Scoreboard:
                 continue
             if visible_fn(bt.x, bt.y):
                 bt.misses += 1
+                if self.strict_missing:
+                    # v0.3.2: missing only after missing_time s of CONTINUOUS
+                    # in-view misses (a 0.5 s gap restarts the clock)
+                    t0, tl = getattr(bt, "miss_t0", None), getattr(bt, "miss_last", None)
+                    if t0 is None or tl is None or now - tl > 0.5:
+                        bt.miss_t0 = t0 = now
+                    bt.miss_last = now
+                    gone = now - t0 >= self.missing_time
+                    if bt.state == "hit_pending" and bt.misses >= 3:
+                        self._set(bt, "fallen", now, "gone after hit")
+                    elif bt.state in ("expected", "upright") and gone:
+                        self._set(bt, "missing", now, "not seen for %.1f s in view" % (now - t0))
+                        if bt.source in ("photo", "practice"):
+                            bt.conf = min(bt.conf, 0.3)     # stays a low-value candidate
+                    continue
                 if bt.state == "hit_pending" and bt.misses >= 3:
                     self._set(bt, "fallen", now, "gone after hit")
                 elif bt.state == "expected" and bt.misses >= (15 if bt.source == "photo" else

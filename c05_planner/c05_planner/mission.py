@@ -179,7 +179,9 @@ class Mission:
                  cam_offset=0.06, plan_speed=0.15, plan_slack=0.10, wd_time=4.0,
                  practice_conf=0.6, practice_misses=3, layout_memory=True, practice_match_conf=0.9,
                  near_line_hits=True, reverse_turns=True, zone_retrace=True, manual_layout=True,
-                 start_placement="ruler", rotate_odom=True):
+                 start_placement="ruler", rotate_odom=True,
+                 target_lock=True, opportunistic=True, no_spin=True, corner_giveup=3.0, endgame_s=15.0,
+                 corner_approach=False, line_max_yaw_deg=20.0):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file
@@ -207,6 +209,17 @@ class Mission:
         self.start_placement = start_placement
         self.line_perp_only = "armed"          # armed | always | never (see line_update)
         self.rotate_odom = rotate_odom         # heading fixes rotate the odometry frame
+        # v0.3.2: total heading correction before the camera fix is switched off
+        # (was a fixed 8 deg; odometry was seen drifting 7-8 deg in 45 s)
+        self.line_max_yaw = math.radians(line_max_yaw_deg)
+        # v0.3.2 (runs 13-20)
+        self.target_lock = target_lock         # A: keep the target until hit / gone
+        self.lock_min_s, self.lock_gain = 1.5, 0.30
+        self.opportunistic = opportunistic     # C: bottles that land in the plow count
+        self.no_spin = no_spin                 # B: no route -> nearest bottle, not spinning
+        self.corner_giveup = corner_giveup     # D: s close to a target without a hit, 0 = off
+        self.endgame_s = endgame_s             # E: last s: no trips > 1.5 m (except red bonus), 0 = off
+        self.corner_approach = corner_approach # D: straight 40 cm final run at bottles near lines
         self.dist_since_fix = 0.0
         self._last_xy = None
         self.cam = Camera(offset=cam_offset)
@@ -427,7 +440,7 @@ class Mission:
         px = (_c * raw_pose[0] - _s * raw_pose[1] + nc[0]) if self.rotate_odom else raw_pose[0] + nc[0]
         py = (_s * raw_pose[0] + _c * raw_pose[1] + nc[1]) if self.rotate_odom else raw_pose[1] + nc[1]
         if math.hypot(px - raw_pose[0], py - raw_pose[1]) > max_total or \
-                abs(nc[2]) > math.radians(8):
+                abs(nc[2]) > self.line_max_yaw:
             if not getattr(self, "line_disabled", False):
                 self.log("line correction disabled: total correction too large %s" % (self.corr,))
             self.line_disabled = True
@@ -743,7 +756,24 @@ class Mission:
                     self.leg_request = (nxt, (b.x, b.y, pose[2]))
                 else:
                     self.next_leg = (nxt, self._plan_path((b.x, b.y, pose[2]), nxt))
-            if (d < 0.10 or self._in_plow(pose, b)) and b.state in ("upright", "expected"):
+            live = ("upright", "expected") + (("missing",) if self.sb.missing_candidates else ())
+            # v0.3.2 D: close to the target for corner_giveup s without a hit -> give up on it
+            if d < 0.30 and b.state in live and self.corner_giveup > 0:
+                if getattr(self, "_near_since", None) is None or self._near_ref is not b:
+                    self._near_since, self._near_ref = now, b
+                elif now - self._near_since > self.corner_giveup:
+                    b.attempts += 1
+                    self.log("gave up on %s bottle at (%.2f, %.2f): %.1f s close without a hit"
+                             % (b.color, b.x, b.y, now - self._near_since))
+                    self._near_since = None
+                    self.target, self.path, self.dirty = None, [], True
+                    b = None
+            elif d >= 0.30:
+                self._near_since = None
+            if b is None:
+                pass
+            elif (d < 0.10 or self._in_plow(pose, b)) and b.state in live:
+                self._near_since = None
                 self.sb.mark_hit(b, now)
                 if self.zone_retrace and not self.forward_only and self.f.in_zone(pose[0], pose[1]) \
                         and len(self.zone_trail) >= 2:
@@ -767,9 +797,18 @@ class Mission:
                 else:
                     self.dirty = True
                 self.next_leg = None
-            elif b.state not in ("upright", "expected"):
+            elif b.state not in live:
                 self.target = None
                 self.dirty = True
+        # v0.3.2 C: any other standing bottle that ends up in the plow counts too
+        if self.opportunistic:
+            for ob in self.sb.bottles:
+                if ob.state in ("upright", "expected") and (self.target is None or self.target.kind != "bottle"
+                                                           or ob is not self.target.ref) \
+                        and self._in_plow(pose, ob):
+                    self.sb.mark_hit(ob, now)
+                    self.dirty = True
+                    self.log("opportunistic hit: %s at (%.2f, %.2f)" % (ob.color, ob.x, ob.y))
 
         self._now = now
         # obstacle-zone route memory: remember how we drove in
@@ -859,6 +898,7 @@ class Mission:
         return max(0.0, tl * (1.0 - self.plan_slack) - 1.0)
 
     def _compute_route(self, pose, tl):
+        self.pl.endgame = bool(self.endgame_s) and tl < self.endgame_s
         route = self.pl.solve(pose, self._plan_time(tl), explore=True, budget_s=0.15)
         if not route:
             # nothing fits the estimate: still go for the closest bottle instead
@@ -914,6 +954,22 @@ class Mission:
             self.route, self.target, self.path = [], None, []
             return
         new = route[0]
+        if self.target_lock and cur is not None and cur.kind == "bottle" and not self._same(cur, new):
+            live = ("upright", "expected") + (("missing",) if self.sb.missing_candidates else ())
+            if cur.ref.state in live and cur.ref.attempts < self.pl.max_attempts:
+                keep = now - getattr(self, "last_switch", -99.0) < self.lock_min_s
+                if not keep and new.kind == "bottle":
+                    # switch only if the new target is clearly better per second
+                    def rate(n):
+                        t = self.pl.travel(pose[:2], (n.x, n.y)) + self.pl.turn(
+                            pose[2], math.atan2(n.y - pose[1], n.x - pose[0])) + self.pl.hit_overhead
+                        return n.value / max(0.3, t)
+                    keep = rate(new) < (1.0 + self.lock_gain) * rate(cur)
+                elif not keep:
+                    keep = True          # never drop a live bottle for exploring
+                if keep:
+                    self.route = [cur] + [n for n in route if not self._same(n, cur)]
+                    return
         # hysteresis: keep the current target unless the new plan is clearly better
         if cur is not None and not self._same(cur, new):
             if any(self._same(cur, n) for n in route[:3]) and self.path:
@@ -921,6 +977,8 @@ class Mission:
         if self.target is None or not self._same(self.target, new):
             self.explore_phase = None
             self.next_leg = None
+        if cur is None or not self._same(cur, new):
+            self.last_switch = now
         self.route = route
         self.target = new
         # a path computed a moment ago is fine if its start is still close
@@ -957,8 +1015,12 @@ class Mission:
         curve that passes THROUGH the bottle (within 5 cm) and carries on to
         the next target, so the robot hits while passing instead of stopping
         and turning at every bottle."""
-        p = self.pl.path_to(pose, node)
         self._through_candidate = None
+        if self.corner_approach and node.kind == "bottle" and self.f.clearance(node.x, node.y) < 0.10:
+            sp = self._straight_entry_path(pose, node)
+            if sp:
+                return sp
+        p = self.pl.path_to(pose, node)
         if p and nxt is not None and node.kind == "bottle" and len(p) >= 2:
             p2 = self.pl.grid.path((node.x, node.y), (nxt.x, nxt.y))
             if p2 and len(p2) >= 2:
@@ -1001,6 +1063,51 @@ class Mission:
             if all(self.f.segment_legal(a, b, step=0.01) for a, b in zip(cur, cur[1:])):
                 return cur
         return pts
+
+    def _straight_entry_path(self, pose, node, run=0.40):
+        """v0.3.2 D: bottle close to lines / in a corner: finish with a straight
+        run of `run` m so the camera keeps it in view almost to the plow and the
+        odometry has no last-second turn. Only the centre must stay clear of the
+        lines (whole-robot rule), with the current pose uncertainty as margin."""
+        u = max(0.03, self.pose_uncertainty())
+        to_b = math.atan2(node.y - pose[1], node.x - pose[0])
+        best = None
+        for k in range(24):
+            a = k * math.pi / 12
+            ex, ey = node.x + run * math.cos(a), node.y + run * math.sin(a)
+            if not self.f.legal(ex, ey):
+                continue
+            if not all(self._near_line_ok(node.x + (run * j / 10) * math.cos(a),
+                                          node.y + (run * j / 10) * math.sin(a), u) for j in range(3, 11)):
+                continue
+            # arrive heading toward the bottle: prefer entries on our side
+            turn = abs(wrap((a + math.pi) - to_b))
+            d = self.pl.travel(pose[:2], (ex, ey))
+            if d == float("inf"):
+                continue
+            c = d + 0.6 * turn
+            if best is None or c < best[0]:
+                best = (c, ex, ey)
+        if best is None:
+            return None
+        _, ex, ey = best
+        if math.hypot(pose[0] - ex, pose[1] - ey) < 0.08:
+            return [(ex, ey), (node.x, node.y)]
+        p = self.pl.grid.path((pose[0], pose[1]), (ex, ey))
+        if not p or len(p) < 2:
+            return None
+        p = self._smooth_path(pose, list(p[:-1]) + [(ex, ey)])
+        return list(p) + [(node.x, node.y)]
+
+    def _nearest_candidate(self, pose):
+        best, bd = None, 1e9
+        for b in self.sb.targets():
+            if b.attempts >= self.pl.max_attempts:
+                continue
+            d = self.pl.travel(pose[:2], (b.x, b.y))
+            if d < bd:
+                best, bd = b, d
+        return best if bd < float("inf") else None
 
     def pose_uncertainty(self):
         """Rough 1-sigma-ish position error (m): small right after a camera
@@ -1054,6 +1161,34 @@ class Mission:
             err = wrap(math.atan2(self.target.y - y, self.target.x - x) - yaw)
             return 0.0, math.copysign(min(0.6, self._turn_rate(abs(err))), err) if abs(err) > 0.1 else 0.0
         if self.target is None:
+            if self.no_spin:
+                nb = self._nearest_candidate(pose)
+                if nb is not None:
+                    from .planner import Node
+                    self.target = Node("bottle", nb.x, nb.y, self.pl.bottle_value(nb), ref=nb, color=nb.color)
+                    self.route = [self.target]
+                    self.last_switch = now
+                    self.path = self._plan_path(pose, self.target) or []
+                    self.log("no route: heading for the nearest bottle (%s at %.2f, %.2f)" % (nb.color, nb.x, nb.y))
+                    return 0.0, 0.0
+                # explore mode / nothing known: drive to the best nearby unseen
+                # viewpoint (short, purposeful search) instead of spinning
+                try:
+                    ex = [n for n in self.pl.explore_nodes(pose) if n.value > 0]
+                except Exception:
+                    ex = []
+                if ex:
+                    def gain(n):
+                        t = self.pl.travel(pose[:2], (n.x, n.y))
+                        return n.value / (0.5 + t) if t < float("inf") else -1
+                    n = max(ex, key=gain)
+                    if gain(n) > 0:
+                        self.target, self.route = n, [n]
+                        self.explore_phase = None
+                        self.last_switch = now
+                        self.path = self._plan_path(pose, n) or []
+                        self.log("no route: searching toward (%.2f, %.2f)" % (n.x, n.y))
+                        return 0.0, 0.0
             return 0.0, 0.9  # nothing to do: look around (never stand still 10 s)
         if self.target.kind == "explore":
             reach = 0.07 if self.target.yaw is not None else 0.12

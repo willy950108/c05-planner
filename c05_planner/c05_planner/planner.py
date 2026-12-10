@@ -284,8 +284,19 @@ class Planner:
     # ---------- solver ----------
     def build_nodes(self, pose, explore=True):
         nodes = []
+        # v0.3.2 E: last seconds -> nothing farther than endgame_dist, except reds
+        # when every remaining red is in reach of the all-red bonus
+        endgame = getattr(self, "endgame", False)
+        if endgame:
+            reds_done = sum(1 for b in self.sb.bottles if b.color == "red" and b.state == "fallen"
+                            and not getattr(b, "counted_before", False))
+            reds_live = sum(1 for b in self.sb.targets() if b.color == "red" and b.attempts < self.max_attempts)
+            bonus_open = reds_done + reds_live >= self.sb.rules["counts"]["red"]
         for b in self.sb.targets():
             if b.attempts >= self.max_attempts:
+                continue
+            if endgame and self.grid.distance(pose[:2], (b.x, b.y)) > getattr(self, "endgame_dist", 1.5) \
+                    and not (b.color == "red" and bonus_open):
                 continue
             cx, cy, cr = self.f.circle
             if math.hypot(b.x - cx, b.y - cy) < cr + self.circle_keepout:
@@ -298,7 +309,10 @@ class Planner:
                 val += self.yellow_bonus     # team rule: both yellows always in the plan
             nodes.append(Node("bottle", b.x, b.y, val, ref=b, color=b.color))
         if explore:
-            nodes += self.explore_nodes(pose)
+            ex = self.explore_nodes(pose)
+            if endgame:
+                ex = [n for n in ex if math.hypot(n.x - pose[0], n.y - pose[1]) <= getattr(self, "endgame_dist", 1.5)]
+            nodes += ex
         return nodes
 
     def solve(self, pose, time_left, explore=True, budget_s=0.25, max_bottles=14):

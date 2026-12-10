@@ -65,6 +65,14 @@ class C05Planner(Node):
         p("zone_retrace", True)                 # v0.3: back out of obstacle zones on the entry path (needs forward_only false)
         p("layout_memory", True)                # v0.3: several practice layouts "a.json;b.json" in mode practice
         p("start_placement", "ruler")           # v0.3.1: ruler | hand (hand: camera lines fix the start pose before the button)
+        p("target_lock", True)                  # v0.3.2 A: keep the target until hit/gone (switch: +30%, not within 1.5 s)
+        p("strict_missing", True)               # v0.3.2 B: missing = 1.5 s continuously in view and unseen
+        p("no_spin", True)                      # v0.3.2 B: no route -> nearest bottle instead of spinning
+        p("opportunistic", True)                # v0.3.2 C: any bottle in the plow counts
+        p("corner_approach", False)             # v0.3.2 D: straight 40 cm final run at bottles near lines (off: cost score in sim)
+        p("corner_giveup", 3.0)                 # v0.3.2 D: s within 30 cm of a target without a hit (0 = off)
+        p("endgame_s", 15.0)                    # v0.3.2 E: last s without trips > 1.5 m (0 = off)
+        p("line_max_yaw_deg", 20.0)             # v0.3.2: total camera heading fix allowed (was 8)
         p("manual_layout", True)                # v0.3.1: choose layout A/B/C by hand before start (button / UDP "layout next")
         p("planner_params", "{}")               # JSON, e.g. {"yellow_bonus": 8, "explore_discount": 0.6}
         p("run_log_dir", "~/c05/runs")          # one JSON record per attempt
@@ -101,6 +109,9 @@ class C05Planner(Node):
                          near_line_hits=g("near_line_hits"), reverse_turns=g("reverse_turns"),
                          zone_retrace=g("zone_retrace"), layout_memory=g("layout_memory"),
                          manual_layout=g("manual_layout"), start_placement=g("start_placement"),
+                         target_lock=g("target_lock"), no_spin=g("no_spin"), opportunistic=g("opportunistic"),
+                         corner_approach=g("corner_approach"), corner_giveup=g("corner_giveup"),
+                         endgame_s=g("endgame_s"), line_max_yaw_deg=g("line_max_yaw_deg"),
                          log=lambda s: self.get_logger().info(s))
         try:
             for k, val in json.loads(g("planner_params") or "{}").items():
@@ -111,6 +122,7 @@ class C05Planner(Node):
                     setattr(tgt, k, val)
         except ValueError as e:
             self.get_logger().error("planner_params not JSON: %r" % (e,))
+        self.m.sb.strict_missing = g("strict_missing")
         self.run_log_dir = os.path.expanduser(g("run_log_dir"))
         self._prev_state = None
         self.lock = threading.Lock()

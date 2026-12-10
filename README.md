@@ -12,6 +12,7 @@
 | `c05_planner/` | ROS2 套件本體（規劃器、計分板、控制、模擬、測試） |
 | `tools/photo_to_coords.html` | 照片轉瓶子座標工具（產生 bottles_prior.json） |
 | `tools/c05_up.sh`、`c05_button.py`、`c05-button.service`、`probe_gpio.py` | 啟動腳本與按鈕相關工具 |
+| `pi/` | Pi 端檔案（2026-12-10 從 Pi `~/ros2_ws/c05_ours/` 備份）：`up.sh` 啟動、`startkey/` 電源鍵、`guard/` Guard 設定檔副本與不接 IR 的啟動、`line_calib.json` 鏡頭校正、`field_ours.json`、`bottles_prior.json` 與 `priors/` 擺法、`run_report.py` 等工具 |
 | `PLANNER.md` | 套件說明（跟著每個版本更新） |
 
 ## 版本
@@ -29,8 +30,9 @@
 | `v0.2.6` | 防卡死（離線太近時脫困、4 秒看門狗）。**之後的修改都以這版為基礎，一次一個小補丁、用參數開關** |
 | `v0.3.0` | 小補丁（都可用參數關掉）：練習照片軟參考、記住多張擺法並自動比對、靠線瓶放寬、倒車轉彎與障礙區原路倒出（要 Guard 允許倒車）、每場記錄＋`tools/review_run.py`、規劃參數可調 |
 | `v0.3.1` | 電源鍵手動選擺法 A～F、照片工具 Plan 合併檔、自動比對加強、手放起點（鏡頭修正）、角度修正後里程計方向跟著轉、右下起點 (3.33,0.18) |
+| `v0.3.2` | Run 13～20 之後的修正（都可用參數關掉）：目標鎖定、嚴格判定不見、沒路線不原地轉、順路撞、角落瓶 3 秒放棄、最後 15 秒不跑遠、角度修正上限 20°；加入 `pi/` Pi 端檔案 |
 
-之後每出一個新版本，就在 `main` 新增一個 commit，並建立分支 `version/v0.2.7` 指向它。
+之後每出一個新版本，就在 `main` 新增一個 commit，並建立分支 `version/v0.3.3` 指向它。
 
 在 GitHub 網頁上：點左上角的分支選單（顯示 `main` 的地方）就能切換到任何一版瀏覽或下載。
 
@@ -81,5 +83,6 @@ cd ~/ros2_ws/c05_ours/ws && colcon build --packages-select c05_planner && source
 
 ## TODO
 
-- [ ] 加入 Pi 端檔案：`up.sh`、`startkey`、Guard 設定檔副本、`bottles_prior.json`。
-      這些檔案在 Pi 的 `~/ros2_ws/c05_ours/` 和電腦備份 `Downloads\c05_ours_backup_20261210\c05_ours_backup.tgz` 裡，之後由 Pi 測試那邊補上。
+- [x] 加入 Pi 端檔案（放在 `pi/`，2026-12-10 的 Pi 備份，已檢查沒有密碼或金鑰）。
+- [ ] Pi 的 `startkey` 還要加上「開始前長按 = 換擺法」（v0.3.1 起的功能，`tools/c05_button.py` 已經有）。
+- [ ] `pi/up.sh` 裡的註解還寫 v0.2.1，Pi 更新規劃器版本後一起改。
