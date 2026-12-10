@@ -129,6 +129,8 @@ class Planner:
     # ---------- Mode A: systematic sweep lap ----------
     def set_lap(self, start_name):
         first, direction = self.f.lap_entry.get(start_name, [0, 1])
+        if start_name == "right" and getattr(self, "lap_right_up", False):
+            first, direction = 5, 1      # v0.3.4: from the right start sweep up the right side first
         n = len(self.f.lap)
         order = [(first + direction * k) % n for k in range(n)]
         self.lap = []
@@ -193,6 +195,14 @@ class Planner:
             return []
         self.update_lap(pose)
         self._per_cell = self.explore_discount * 1.7 * unseen_bottles / float(total_unseen)
+        if getattr(self, "red_hunt", 0) and getattr(self, "time_left", 99.0) >= 15.0:
+            # v0.3.4: 5 reds down and the last one never seen -> unseen ground is
+            # worth the 6th red plus the all-red bonus
+            rc = self.sb.rules["counts"]["red"]
+            reds_known = sum(1 for b in self.sb.bottles if b.color == "red" and b.source != "prior"
+                             and b.state in ("upright", "expected", "hit_pending", "fallen"))
+            if self.sb.reds_done_for_plan() >= rc - 1 and reds_known < rc:
+                self._per_cell += self.red_hunt * (rc - reds_known) / float(total_unseen)
         out = []
         for idx in range(self.lap_pos, len(self.lap)):
             x, y, yaw, done = self.lap[idx]
@@ -312,6 +322,43 @@ class Planner:
                 ex = [n for n in ex if math.hypot(n.x - pose[0], n.y - pose[1]) <= getattr(self, "endgame_dist", 1.5)]
             nodes += ex
         return nodes
+
+    def insert_on_the_way(self, pose, route, max_extra=1.0):
+        """v0.3.4: put known bottles that cost at most max_extra seconds more
+        between two route stops (cheap blues next to the path)."""
+        if not route:
+            return route
+        inroute = set(id(n.ref) for n in route if n.kind == "bottle")
+        cands = [b for b in self.sb.targets() if id(b) not in inroute and b.attempts < self.max_attempts
+                 and b.state in ("upright", "expected")]
+        if not cands:
+            return route
+        cx, cy, cr = self.f.circle
+        out = list(route)
+        for b in cands:
+            if math.hypot(b.x - cx, b.y - cy) < cr + self.circle_keepout:
+                continue
+            best = None
+            prev = (pose[0], pose[1], pose[2])
+            for i, n in enumerate(out):
+                a = prev[:2]
+                h_in = prev[2]
+                h_ab = math.atan2(n.y - a[1], n.x - a[0])
+                base = self.travel(a, (n.x, n.y)) + self.turn(h_in, h_ab)
+                h_ac = math.atan2(b.y - a[1], b.x - a[0])
+                h_cb = math.atan2(n.y - b.y, n.x - b.x)
+                via = self.travel(a, (b.x, b.y)) + self.travel((b.x, b.y), (n.x, n.y)) \
+                    + self.turn(h_in, h_ac) + self.turn(h_ac, h_cb) + self.hit_overhead
+                extra = via - base
+                if extra <= max_extra and (best is None or extra < best[0]):
+                    best = (extra, i)
+                prev = (n.x, n.y, h_ab)
+                if i >= 3:
+                    break        # only the next few legs: later ones get re-planned anyway
+            if best is not None:
+                out.insert(best[1], Node("bottle", b.x, b.y, self.bottle_value(b), ref=b, color=b.color))
+                inroute.add(id(b))
+        return out
 
     def solve(self, pose, time_left, explore=True, budget_s=0.25, max_bottles=14):
         nodes = self.build_nodes(pose, explore)

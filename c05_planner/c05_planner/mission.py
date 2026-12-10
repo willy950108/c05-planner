@@ -184,7 +184,8 @@ class Mission:
                  corner_approach=False, line_max_yaw_deg=20.0,
                  field_clamp=True, cap_merge=True, far_range=0.0, reassoc_missing=True,
                  glance=True, glance_deg=40.0, glance_min_cells=20, glance_gap=6.0, scan_mid=True,
-                 confirm_fallen=True, revisit_unconfirmed=False, collateral=True):
+                 confirm_fallen=True, revisit_unconfirmed=False, collateral=True,
+                 no_rehit=True, armed_route=True, on_the_way=0.0, red_hunt=5.0, lap_right_up=False):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file
@@ -203,6 +204,11 @@ class Mission:
         self.sb.cap_merge = cap_merge
         self.sb.reassoc_missing = reassoc_missing
         self.sb.confirm_fallen = confirm_fallen
+        self.sb.no_rehit = no_rehit
+        self.armed_route = armed_route    # v0.3.4: keep re-planning while armed, leave at once on start
+        self._armed_plan_t = -99.0
+        self.on_the_way = on_the_way      # v0.3.4: s of extra time allowed for a bottle next to the route
+        self._armed_path = None
         self.sb.revisit_unconfirmed = revisit_unconfirmed
         self.sb.far_range = far_range
         # v0.3.3: glance sideways at unseen ground while driving; optional mid-field scans
@@ -251,6 +257,8 @@ class Mission:
         self.plan_speed, self.plan_slack = plan_speed, plan_slack
         self.pl = Planner(self.f, self.sb, self.cam, v=min(v_max * 0.9, plan_speed),
                           w=min(w_max * 0.8, 0.8), hit_overhead=0.8)
+        self.pl.red_hunt = red_hunt               # v0.3.4: value of finding the last red (6th red + bonus)
+        self.pl.lap_right_up = lap_right_up       # v0.3.4: right start sweeps up the right side first
         self.state = "init"
         self.mode = None
         self.route = []
@@ -542,6 +550,16 @@ class Mission:
         self.sb.update_detections(dets, now, lambda x, y: self.cam.reliable(pose, x, y))
         if self.layouts is not None:
             self.layouts.update(True)
+        if self.armed_route and now - self._armed_plan_t >= 1.0 and (
+                self.layouts is None or self.layouts.chosen is None):
+            # v0.3.4: what the camera sees before the whistle updates the
+            # route and the first path, so the robot leaves on the start press
+            self._armed_plan_t = now
+            sp = self.start_pose
+            route = self.pl.solve(sp, self._plan_time(self.run_time), explore=True, budget_s=0.3)
+            if route:
+                self.route = route
+                self._armed_path = (route[0], self._plan_path(sp, route[0], route[1] if len(route) > 1 else None))
 
     def run_start(self, now):
         self.t0 = now - self.time_offset
@@ -550,6 +568,9 @@ class Mission:
         if self.layouts is not None and self.layouts.chosen is not None and self.route:
             # matched while standing still: drive off on the precomputed route
             self._apply_route(self.route, now, self.start_pose)
+        elif self.armed_route and self.route and self._armed_path and self._armed_path[0] is self.route[0]:
+            self._apply_route(self.route, now, self.start_pose, path=self._armed_path[1])
+            self.log("start: leaving on the route planned while armed (%d nodes)" % len(self.route))
 
     def restart(self, now, start=None, bottles_reset=False):
         """Second attempt after going out: the robot is back in a start zone,
@@ -1005,7 +1026,10 @@ class Mission:
 
     def _compute_route(self, pose, tl):
         self.pl.endgame = bool(self.endgame_s) and tl < self.endgame_s
+        self.pl.time_left = tl
         route = self.pl.solve(pose, self._plan_time(tl), explore=True, budget_s=0.15)
+        if route and self.on_the_way > 0:
+            route = self.pl.insert_on_the_way(pose, route, self.on_the_way)
         if not route:
             # nothing fits the estimate: still go for the closest bottle instead
             # of spinning (the time estimate is conservative)

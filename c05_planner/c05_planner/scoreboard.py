@@ -58,6 +58,7 @@ class Scoreboard:
         self.confirm_fallen = True       # run 27: 'down' only by time-out stays unconfirmed (no red bonus,
                                          # revived if seen standing)
         self.touched_fn = None           # run 29: fn(bottle) -> True if our footprint brushed it lately
+        self.no_rehit = True             # v0.3.4: hit but still standing -> pick another target
         self.revisit_unconfirmed = False # unconfirmed bottles become cheap targets again (sim: -2.5 pts in photo mode)
         self.rules = rules
         self.bottles = []
@@ -249,6 +250,8 @@ class Scoreboard:
                 self._set(best, "upright", now, "confirmed")
             elif best.state == "hit_pending" and now - best.hit_time > 1.5:
                 self._set(best, "upright", now, "still standing")
+                if self.no_rehit and best.color != "red":   # a red may be re-hit if on the way (route decides)
+                    best.attempts = max(best.attempts, 99)   # v0.3.4: not chased again (on-the-way hits still count)
             elif best.state == "fallen" and getattr(best, "assumed", False) and self.confirm_fallen:
                 best.up_seen = getattr(best, "up_seen", 0) + 1
                 if best.up_seen >= 2:
