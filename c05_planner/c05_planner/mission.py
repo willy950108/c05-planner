@@ -118,17 +118,31 @@ def load_practice_files(paths, field, merge_r=0.10):
     return [(g[0], g[1] / g[3], g[2] / g[3], g[4]) for g in groups] or None, problems
 
 
-def load_prior_file(path, field):
-    """Accepts the photo tool JSON or bottle-coordinates.json.
-    Returns (bottles, problems). bottles = [(color, x_m, y_m, label)]."""
-    problems = []
-    if not path or not os.path.isfile(path):
-        return None, ["no file"]
+def read_layouts_file(path):
+    """Photo tool 'Plan A/B/C' combined file -> [(name, data)], else None."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except Exception as e:  # bad JSON -> Mode A
-        return None, ["unreadable: %s" % e]
+    except Exception:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("layouts"), list):
+        return [(str(l.get("plan") or "ABCDEFGH"[i]), l) for i, l in enumerate(data["layouts"])
+                if isinstance(l, dict)]
+    return None
+
+
+def load_prior_file(path, field, data=None):
+    """Accepts the photo tool JSON or bottle-coordinates.json.
+    Returns (bottles, problems). bottles = [(color, x_m, y_m, label)]."""
+    problems = []
+    if data is None:
+        if not path or not os.path.isfile(path):
+            return None, ["no file"]
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:  # bad JSON -> Mode A
+            return None, ["unreadable: %s" % e]
     raw = data.get("bottles", data if isinstance(data, list) else [])
     out = []
     for i, b in enumerate(raw):
@@ -164,7 +178,8 @@ class Mission:
                  stuck_time=5.0, replan_period=1.0, log=print, forward_only=False,
                  cam_offset=0.06, plan_speed=0.15, plan_slack=0.10, wd_time=4.0,
                  practice_conf=0.6, practice_misses=3, layout_memory=True, practice_match_conf=0.9,
-                 near_line_hits=True, reverse_turns=True, zone_retrace=True):
+                 near_line_hits=True, reverse_turns=True, zone_retrace=True, manual_layout=True,
+                 start_placement="ruler", rotate_odom=True):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file
@@ -185,6 +200,13 @@ class Mission:
         # reversing (only when forward_only=False, i.e. the Guard accepts linear.x < 0)
         self.reverse_turns, self.zone_retrace = reverse_turns, zone_retrace
         self.zone_trail, self.retrace = [], None
+        self.manual_layout = manual_layout     # v0.3.1: pick layout A/B/C by hand before the start
+        # v0.3.1: "ruler" = robot placed exactly at the start pose; "hand" = placed
+        # by eye (+-3 cm / +-5 deg): the camera's line fixes are used already while
+        # standing in the start zone, before the button
+        self.start_placement = start_placement
+        self.line_perp_only = "armed"          # armed | always | never (see line_update)
+        self.rotate_odom = rotate_odom         # heading fixes rotate the odometry frame
         self.dist_since_fix = 0.0
         self._last_xy = None
         self.cam = Camera(offset=cam_offset)
@@ -226,26 +248,43 @@ class Mission:
         sx, sy, syaw = self.f.starts[self.start_name]
         self.start_pose = pose or (sx, sy, math.radians(syaw))
         bottles, problems = (None, ["mode=explore"])
+        pf = str(self.prior_file or "")
+        if self.req_mode in ("auto", "prior") and ";" not in pf and "," not in pf \
+                and pf and os.path.isfile(pf) and read_layouts_file(pf):
+            # a Plan A/B/C file from the photo tool: several remembered layouts
+            self.req_mode = "practice"
         if self.req_mode in ("auto", "prior"):
             bottles, problems = load_prior_file(self.prior_file, self.f)
         if self.req_mode == "practice":
             # practice-field photo(s) as a SOFT prior: the referees move ~1/3
             # of the bottles, so every bottle must be confirmed by the camera
             # and is dropped quickly when its spot is in view and empty
-            groups = [g for g in str(self.prior_file or "").split(";") if g.strip()]
+            groups = []
+            for g in str(self.prior_file or "").split(";"):
+                g = g.strip()
+                if not g:
+                    continue
+                multi = read_layouts_file(g) if ("," not in g and os.path.isfile(g)) else None
+                if multi:
+                    groups += multi            # (name, data) from a Plan A/B/C file
+                else:
+                    groups.append(("ABCDEFGH"[len(groups) % 8], g))
             pb, problems = (None, ["no file"])
+            names = []
             if len(groups) >= 2 and self.layout_memory:
                 lays = []
-                for g in groups:
-                    lb, pr = load_practice_files(g, self.f)
+                for name, g in groups:
+                    lb, pr = (load_prior_file(None, self.f, data=g) if isinstance(g, dict)
+                              else load_practice_files(g, self.f))
                     if lb:
                         lays.append(lb)
+                        names.append(name)
                     else:
                         problems.append(pr)
                 if len(lays) >= 2:
                     from .layouts import LayoutMemory
                     self.mode = "C-practice"
-                    self.layouts = LayoutMemory(self, lays)
+                    self.layouts = LayoutMemory(self, lays, names=names)
                     self.layouts.precompute(lambda: self.pl.solve(
                         self.start_pose, self._plan_time(self.run_time), explore=True, budget_s=0.8))
                     self.layouts.install_blend()
@@ -253,7 +292,9 @@ class Mission:
                 elif lays:
                     pb = lays[0]
             elif groups:
-                pb, problems = load_practice_files(groups[0], self.f)
+                g0 = groups[0][1]
+                pb, problems = (load_prior_file(None, self.f, data=g0) if isinstance(g0, dict)
+                                else load_practice_files(g0, self.f))
             if self.mode == "C-practice":
                 pass
             elif pb:
@@ -290,7 +331,21 @@ class Mission:
         return self.mode
 
     def corrected(self, raw):
-        return (raw[0] + self.corr[0], raw[1] + self.corr[1], wrap(raw[2] + self.corr[2]))
+        tx, ty, th = self.corr
+        if self.rotate_odom and th:
+            # map <- odometry is a full 2D transform: a heading fix also turns
+            # the direction of all later odometry motion (v0.3.1, flag)
+            c, s = math.cos(th), math.sin(th)
+            return (c * raw[0] - s * raw[1] + tx, s * raw[0] + c * raw[1] + ty, wrap(raw[2] + th))
+        return (raw[0] + tx, raw[1] + ty, wrap(raw[2] + th))
+
+    def _corr_after(self, x, y, dx, dy, dth):
+        """New corr after a step (dx, dy, dth) computed at corrected pose (x, y)."""
+        tx, ty, th = self.corr
+        if not self.rotate_odom:
+            return [tx + dx, ty + dy, th + dth]
+        c, s = math.cos(dth), math.sin(dth)
+        return [x + c * (tx - x) - s * (ty - y) + dx, y + s * (tx - x) + c * (ty - y) + dy, th + dth]
 
     def line_update(self, pts, raw_pose, gate=0.15, min_inliers=8, gain=0.8,
                     max_step=0.02, max_turn=math.radians(0.7), lam=5.0, ang_tol=math.radians(8),
@@ -332,7 +387,18 @@ class Mission:
                     best = (md, sg, ds)
             if best is None:
                 continue
+            perp = self.line_perp_only == "always" or (self.line_perp_only == "armed" and self.state == "armed")
             for (qx, qy), (mx, my, d) in zip(inl, best[2]):
+                if perp:
+                    # distance to the INFINITE line: a point past the painted
+                    # end must not pull the pose along the line (it is not
+                    # observable from one line and the error would stick)
+                    sg = best[1]
+                    sx, sy = sg[2] - sg[0], sg[3] - sg[1]
+                    L2 = sx * sx + sy * sy
+                    t = ((qx - sg[0]) * sx + (qy - sg[1]) * sy) / L2
+                    mx, my = sg[0] + t * sx, sg[1] + t * sy
+                    d = math.hypot(qx - mx, qy - my)
                 if d < 1e-6:
                     continue
                 nx, ny = (qx - mx) / d, (qy - my) / d
@@ -354,17 +420,21 @@ class Mission:
         dth = max(-max_turn, min(max_turn, dth))
         # sanity: a correction that runs away means wrong matches or a bad
         # camera calibration -> stop trusting the camera for this run
-        if math.hypot(self.corr[0] + dx, self.corr[1] + dy) > max_total or \
-                abs(self.corr[2] + dth) > math.radians(8):
+        nc = self._corr_after(x, y, dx, dy, dth)
+        # total correction measured where the robot is (with rotate_odom the
+        # translation part alone grows with the distance from the origin)
+        _c, _s = math.cos(nc[2]), math.sin(nc[2])
+        px = (_c * raw_pose[0] - _s * raw_pose[1] + nc[0]) if self.rotate_odom else raw_pose[0] + nc[0]
+        py = (_s * raw_pose[0] + _c * raw_pose[1] + nc[1]) if self.rotate_odom else raw_pose[1] + nc[1]
+        if math.hypot(px - raw_pose[0], py - raw_pose[1]) > max_total or \
+                abs(nc[2]) > math.radians(8):
             if not getattr(self, "line_disabled", False):
                 self.log("line correction disabled: total correction too large %s" % (self.corr,))
             self.line_disabled = True
             return False
         if getattr(self, "line_disabled", False):
             return False
-        self.corr[0] += dx
-        self.corr[1] += dy
-        self.corr[2] += dth
+        self.corr = nc
         self.line_fixes += 1
         self.dist_since_fix = 0.0
         return True
@@ -399,6 +469,30 @@ class Mission:
                     self.corr[1] += k * (qy - py)
                     self.ir_fixes += 1
             self.ir_prev[i] = bool(st)
+
+    def select_layout(self, arg):
+        """Before the start: 'A'/'B'/'C'... picks a remembered layout by hand,
+        'next' cycles A->B->C->auto->A, 'auto' goes back to automatic matching.
+        Returns the current choice ('A', 'B', ... or 'auto')."""
+        lm = self.layouts
+        if lm is None or not self.manual_layout:
+            return None
+        cur = getattr(lm, "manual", None)
+        if self.state == "armed":
+            n = len(lm.layouts)
+            a = str(arg).strip().lower()
+            if a == "next":
+                k = 0 if cur is None else (cur + 1 if cur + 1 < n else None)
+            elif a == "auto":
+                k = None
+            elif a.upper() in [x.upper() for x in lm.names]:
+                k = [x.upper() for x in lm.names].index(a.upper())
+            else:
+                k = cur
+            if k != cur or a != "next":
+                lm.select(k)
+            cur = k
+        return "auto" if cur is None else lm.names[cur]
 
     def observe_armed(self, now, pose, detections=()):
         """Camera frames while standing in the start zone before the start
@@ -518,7 +612,8 @@ class Mission:
                     "near_line_hits", "reverse_turns", "zone_retrace", "layout_memory")},
                 "planner": {k: getattr(self.pl, k, None) for k in (
                     "yellow_bonus", "explore_discount", "hit_overhead", "max_attempts", "circle_keepout")},
-                "layout": None if lm is None else {"chosen": lm.chosen, "scores": lm.scores},
+                "layout": None if lm is None else {"chosen": lm.chosen, "scores": lm.scores,
+                                                   "manual": getattr(lm, "manual", None)},
                 "status": self.status(self._now if hasattr(self, "_now") else None),
                 "events": self.sb.events, "log": self.log_lines, "trace": self.trace,
                 "watchdog_escapes": getattr(self, "wd_count", 0), "line_fixes": self.line_fixes}

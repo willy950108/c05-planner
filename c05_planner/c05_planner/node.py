@@ -64,6 +64,8 @@ class C05Planner(Node):
         p("reverse_turns", True)                # v0.3: back up 10 cm when no room to turn (needs forward_only false)
         p("zone_retrace", True)                 # v0.3: back out of obstacle zones on the entry path (needs forward_only false)
         p("layout_memory", True)                # v0.3: several practice layouts "a.json;b.json" in mode practice
+        p("start_placement", "ruler")           # v0.3.1: ruler | hand (hand: camera lines fix the start pose before the button)
+        p("manual_layout", True)                # v0.3.1: choose layout A/B/C by hand before start (button / UDP "layout next")
         p("planner_params", "{}")               # JSON, e.g. {"yellow_bonus": 8, "explore_discount": 0.6}
         p("run_log_dir", "~/c05/runs")          # one JSON record per attempt
         p("pose_topic", "/odom")
@@ -76,6 +78,7 @@ class C05Planner(Node):
         p("start_service", "/c05/start")
         p("stop_service", "/c05/stop")
         p("restart_topic", "/c05/restart")
+        p("layout_topic", "/c05/layout")         # String: A | B | C | next | auto (before start)
         p("ir_topic", "/c05/ir_sensors")        # [FL, FR, RL, RR], 1 = black
         p("ir_correct", True)                   # use IR line hits to correct the pose
         p("udp_port", 47805)                    # local control for the GPIO button (0 = off)
@@ -97,6 +100,7 @@ class C05Planner(Node):
                          plan_speed=g("plan_speed"), plan_slack=g("plan_slack"), wd_time=g("watchdog_s"),
                          near_line_hits=g("near_line_hits"), reverse_turns=g("reverse_turns"),
                          zone_retrace=g("zone_retrace"), layout_memory=g("layout_memory"),
+                         manual_layout=g("manual_layout"), start_placement=g("start_placement"),
                          log=lambda s: self.get_logger().info(s))
         try:
             for k, val in json.loads(g("planner_params") or "{}").items():
@@ -130,6 +134,7 @@ class C05Planner(Node):
         self.create_subscription(String, g("observations_topic"), self.on_obs, 10, callback_group=self.g_in)
         self.create_subscription(String, g("guard_topic"), self.on_guard, 10, callback_group=self.g_misc)
         self.create_subscription(String, g("restart_topic"), self.on_restart, 1, callback_group=self.g_misc)
+        self.create_subscription(String, g("layout_topic"), self.on_layout, 1, callback_group=self.g_misc)
         self.ir_correct = g("ir_correct")
         self.create_subscription(UInt8MultiArray, g("ir_topic"), self.on_ir, 50, callback_group=self.g_in)
         self.create_service(Trigger, g("start_service"), self.srv_start, callback_group=self.g_misc)
@@ -185,11 +190,23 @@ class C05Planner(Node):
             elif cmd and cmd[0] == "restart":
                 self.on_restart(String(data=",".join(cmd[1:]) or ""))
                 reply = {"ok": True}
+            elif cmd and cmd[0] == "layout":
+                with self.lock:
+                    reply = {"layout": self.m.select_layout(cmd[1] if len(cmd) > 1 else "")}
+            elif cmd and cmd[0] == "placement" and len(cmd) > 1 and cmd[1] in ("hand", "ruler"):
+                with self.lock:
+                    if self.m.state in ("init", "armed"):
+                        self.m.start_placement = cmd[1]
+                    reply = {"placement": self.m.start_placement}
             elif cmd and cmd[0] == "stop":
                 self.srv_stop(None, Trigger.Response())
                 reply = {"ok": True}
             with self.lock:
+                lm = self.m.layouts
+                reply.setdefault("layout", None if lm is None else
+                                 ("auto" if getattr(lm, "manual", None) is None else lm.names[lm.manual]))
                 reply.update({"state": self.m.state, "mode": self.m.mode,
+                              "layouts": 0 if lm is None else len(lm.layouts),
                               "score": self.m.sb.attempt_score(),
                               "odom": self.odom is not None})
             sk.sendto(json.dumps(reply).encode(), addr)
@@ -221,7 +238,8 @@ class C05Planner(Node):
         P = apply_bias(P, self.bias)
         with self.lock:
             pose = self.pose_at(t)
-            running = self.m.state == "running"
+            running = self.m.state == "running" or (
+                self.m.state == "armed" and self.m.start_placement == "hand")
         if running and pose is not None and len(P):
             # raw odometry pose at image time; the update itself is cheap to
             # apply and runs outside the control lock
@@ -345,6 +363,11 @@ class C05Planner(Node):
             self.m.state = "stopped"
         resp.success, resp.message = True, "stopped"
         return resp
+
+    def on_layout(self, msg):
+        with self.lock:
+            cur = self.m.select_layout(msg.data)
+        self.get_logger().info("layout choice: %s" % cur)
 
     def on_restart(self, msg):
         parts = [x.strip() for x in msg.data.split(",")]

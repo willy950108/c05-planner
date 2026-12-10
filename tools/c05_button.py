@@ -4,7 +4,10 @@ OS, outside the ROS container, started at boot by c05-button.service).
 
 Default: the Pi 5's OWN power button and its green ACT LED - no wiring.
   short press (<1 s)   -> start   (only when the planner says ARMED)
-  hold 1.5-4 s         -> restart (second attempt, from the other start zone)
+  hold 1.5-4 s         -> before the start (ARMED): next remembered layout
+                          A -> B -> C -> auto -> A; the light blinks 1/2/3
+                          times for A/B/C (long flash = auto), then solid
+                       -> after the start: restart (second attempt, other start zone)
   (never hold the power button 7 s or more: the firmware cuts power)
 Fallback: an external button on a GPIO pin (--source gpio --pin N), which
 also allows "hold 5 s -> stop".
@@ -65,7 +68,14 @@ def on_hold(held):
     if a.source == "gpio" and held >= 5.0:
         send("stop")
     elif 1.5 <= held < (4.5 if a.source == "power" else 5.0):
-        send("restart")
+        st = udp("status")
+        if st and st.get("state") == "armed" and st.get("layouts", 0) >= 2:
+            r = udp("layout next")
+            print(time.strftime("%H:%M:%S"), "layout next ->", r, flush=True)
+            if r and r.get("layout"):
+                show_layout(r["layout"])
+        else:
+            send("restart")
     elif 0.03 <= held < 1.0:
         send("start")
     else:
@@ -108,12 +118,32 @@ class NoLed:
 led = ActLed() if a.led == "act" else NoLed() if a.led == "none" else GpioLed(int(a.led))
 
 
+led_pause = [0.0]
+
+
+def show_layout(lay):
+    """Blink 1/2/3... times for layout A/B/C..., one long flash for auto."""
+    led_pause[0] = time.time() + 3.0
+    led.set(False)
+    time.sleep(0.4)
+    if lay == "auto":
+        led.set(True); time.sleep(1.2); led.set(False)
+    else:
+        for _ in range(("ABCDEFGH".index(lay) + 1) if lay in "ABCDEFGH" and len(lay) == 1 else 1):
+            led.set(True); time.sleep(0.25); led.set(False); time.sleep(0.3)
+    time.sleep(0.5)
+    led_pause[0] = 0.0
+
+
 def led_loop():
     t = 0
     while True:
         r = udp("status")
         s = r.get("state") if r else None
         for _ in range(10):
+            if time.time() < led_pause[0]:
+                time.sleep(0.1)
+                continue
             if s is None:
                 on = (t // 5) % 2 == 0
             elif s == "armed":

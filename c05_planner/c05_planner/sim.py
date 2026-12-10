@@ -26,7 +26,7 @@ def point_in_rect(px, py, x, y, yaw, fp, pad):
 class Sim:
     def __init__(self, bottles, field=None, seed=0, det_p=0.85, noise=0.02,
                  knock_p=0.92, odom_noise=0.0, ir_mode="off", line_corr=False,
-                 cam_bias=(0.0, 0.0, 0.0), async_plan=False, far_dets=False):
+                 cam_bias=(0.0, 0.0, 0.0), async_plan=False, far_dets=False, start_err=(0.0, 0.0, 0.0)):
         self.f = field or Field()
         self.rng = random.Random(seed)
         self.bottles = [SimBottle(*b) for b in bottles]
@@ -37,6 +37,7 @@ class Sim:
         self.cam_bias = cam_bias       # residual calibration error (dx, dy, dyaw)
         self.async_plan = async_plan   # emulate the ROS node's background planner
         self.far_dets = far_dets       # emulate the real vision: far, noisy, duplicated boxes
+        self.start_err = start_err     # true start pose - nominal (hand placement), m, m, rad
 
     def detect(self, pose, cam):
         out = []
@@ -123,10 +124,23 @@ class Sim:
         mission.prestart()
         mission.async_plan = self.async_plan
         x, y, yaw = mission.start_pose
+        nominal = (x, y, yaw)
+        x, y, yaw = x + self.start_err[0], y + self.start_err[1], yaw + self.start_err[2]
         # bring-up: the camera runs ~2 s in the start zone before the button
         if hasattr(mission, "observe_armed"):
             for k in range(20):
-                mission.observe_armed(-2.0 + 0.1 * k, (x, y, yaw), self.detect((x, y, yaw), mission.cam))
+                if self.line_corr and getattr(mission, "start_placement", "ruler") == "hand":
+                    mission.line_update(self.line_points((x, y, yaw), mission.cam), nominal)
+                # detections are seen from the true pose, placed with the believed one
+                dets = []
+                for d in self.detect((x, y, yaw), mission.cam):
+                    c, s_ = math.cos(yaw), math.sin(yaw)
+                    fx = c * (d["x"] - x) + s_ * (d["y"] - y)
+                    ly = -s_ * (d["x"] - x) + c * (d["y"] - y)
+                    bp = mission.corrected(nominal)
+                    cb, sb = math.cos(bp[2]), math.sin(bp[2])
+                    dets.append({"color": d["color"], "x": bp[0] + cb * fx - sb * ly, "y": bp[1] + sb * fx + cb * ly})
+                mission.observe_armed(-2.0 + 0.1 * k, mission.corrected(nominal), dets)
         mission.run_start(0.0)
         t = 0.0
         v_cur = w_cur = 0.0
@@ -134,7 +148,7 @@ class Sim:
         trace = []
         last_move_t, last_xy = 0.0, (x, y)
         # believed (odometry) pose drifts away from the true pose
-        bx, by, byaw = x, y, yaw
+        bx, by, byaw = nominal     # odometry starts at the NOMINAL start pose
         es = self.rng.gauss(0, 0.02 * self.odom_noise)     # wheel-scale error
         ew = self.rng.gauss(0, 0.015 * self.odom_noise)    # yaw-rate scale error (IMU fused)
         wb = self.rng.gauss(0, 0.003 * self.odom_noise)    # yaw bias rad/s
@@ -198,7 +212,8 @@ class Sim:
             if t > mission.run_time + 1:
                 break
         return {"score": self.score(), "believed": mission.sb.score(), "out": out,
-                "drift_cm": round(100 * math.hypot(bx + mission.corr[0] - x, by + mission.corr[1] - y), 1),
+                "drift_cm": round(100 * math.hypot(mission.corrected((bx, by, byaw))[0] - x,
+                                                   mission.corrected((bx, by, byaw))[1] - y), 1),
                 "line_fixes": mission.line_fixes,
                 "tracks": len(mission.sb.bottles),
                 "max_tracks": getattr(mission, "_max_tracks", None),

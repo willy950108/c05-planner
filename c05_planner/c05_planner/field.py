@@ -41,7 +41,7 @@ DEFAULT_FIELD = {
     "lap_entry": {"left": [0, 1], "right": [4, -1]},   # first index, direction
     "starts": {
         "left": [0.15, 1.75, -90],    # ruler-placed, recommended
-        "right": [3.35, 0.15, 180],
+        "right": [3.33, 0.18, 180],   # team-measured ruler pose (frame = outer edge of the 2 cm lines)
     },
 }
 
