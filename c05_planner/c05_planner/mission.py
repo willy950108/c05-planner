@@ -672,7 +672,9 @@ class Mission:
         return {"mode": self.mode, "start": self.start_name, "attempt": getattr(self, "attempt", 1),
                 "params": {k: getattr(self, k, None) for k in (
                     "v_max", "w_max", "forward_only", "plan_speed", "plan_slack", "wd_time",
-                    "near_line_hits", "reverse_turns", "zone_retrace", "layout_memory")},
+                    "near_line_hits", "reverse_turns", "zone_retrace", "layout_memory",
+                    "time_cap", "nudge", "armed_route", "on_the_way", "glance", "scan_mid")},
+                "time_cap_drops": getattr(self, "time_cap_drops", 0),
                 "planner": {k: getattr(self.pl, k, None) for k in (
                     "yellow_bonus", "explore_discount", "hit_overhead", "max_attempts", "circle_keepout")},
                 "layout": None if lm is None else {"chosen": lm.chosen, "scores": lm.scores,
@@ -818,6 +820,7 @@ class Mission:
                 b.engaged = getattr(b, "engaged", 0.0) + dt
                 if b.engaged > self.time_caps.get(b.color, 6.0):
                     b.attempts = max(b.attempts, 99)
+                    self.time_cap_drops = getattr(self, "time_cap_drops", 0) + 1
                     self.log("time cap: giving up %s bottle at (%.2f, %.2f) after %.1f s close"
                              % (b.color, b.x, b.y, b.engaged))
                     self.target, self.path, self.dirty = None, [], True
@@ -1613,7 +1616,7 @@ class Mission:
                   "corr": [round(self.corr[0], 3), round(self.corr[1], 3), round(math.degrees(self.corr[2]), 2)],
                   "line_fixes": self.line_fixes, "line_disabled": getattr(self, "line_disabled", False),
                   "solve_ms": self.solve_ms, "tracks": len(self.sb.bottles),
-                  "watchdog_escapes": getattr(self, "wd_count", 0), "glances": self.glances,
+                  "watchdog_escapes": getattr(self, "wd_count", 0), "glances": self.glances, "time_cap_drops": getattr(self, "time_cap_drops", 0),
                   "time_left": None if (self.t0 is None or now is None) else round(self.time_left(now), 1),
                   "target": None if self.target is None else {
                       "kind": self.target.kind, "x": round(self.target.x, 3), "y": round(self.target.y, 3),
