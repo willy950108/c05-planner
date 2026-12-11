@@ -49,6 +49,10 @@ class C05Planner(Node):
         p = self.declare_parameter
         p("mode", "auto")                       # auto | explore | prior | practice (soft prior, comma-separated files ok)
         p("prior_file", "~/c05/bottles_prior.json")
+        p("speed_preset", "")                   # v0.3.13: "" normal | cruise | fast | fast_cruise (overrides v_max/w_max/cruise_v)
+        p("cruise_v", 0.0)                      # v0.3.13: >v_max = faster on long clear straights (0 = off)
+        p("cruise_clear", 0.10)                 # m of line slack (plus pose uncertainty) needed to cruise
+        p("cruise_slow", 0.40)                  # m: back at v_max this far before a bend / the target
         p("photo_correct", True)                # v0.3.12: undo the wide-angle photo stretch
         p("photo_corr_x", "0.065,0.957")        # x' = a + b*x (tools/fit_photo_corr.py)
         p("photo_corr_y", "0.0049,0.930")       # y' = a + b*y
@@ -146,7 +150,7 @@ class C05Planner(Node):
         self.m = Mission(field=field, start=g("start"),
                          prior_file=",".join(os.path.expanduser(q.strip()) for q in g("prior_file").split(",")),
                          mode=g("mode"), run_time=g("run_time"),
-                         v_max=self.v_max, w_max=self.w_max,
+                         v_max=self.v_max, w_max=self.w_max, cruise_v=g("cruise_v"), cruise_clear=g("cruise_clear"), cruise_slow=g("cruise_slow"), speed_preset=g("speed_preset"),
                          forward_only=self.forward_only, cam_offset=g("camera_x"),
                          plan_speed=g("plan_speed"), plan_slack=g("plan_slack"), wd_time=g("watchdog_s"),
                          near_line_hits=g("near_line_hits"), reverse_turns=g("reverse_turns"),
@@ -169,6 +173,10 @@ class C05Planner(Node):
         except ValueError as e:
             self.get_logger().error("planner_params not JSON: %r" % (e,))
         self.m.sb.strict_missing = g("strict_missing")
+        # v0.3.13: the node's own clamp must allow the preset / cruise speed
+        self.v_max, self.w_max = max(self.m.v_max, self.m.cruise_v), self.m.w_max
+        self.get_logger().info("speed: preset %s v_max %.2f w_max %.2f cruise %.2f" % (
+            self.m.speed_preset, self.m.v_max, self.m.w_max, self.m.cruise_v))
         self.run_log_dir = os.path.expanduser(g("run_log_dir"))
         self._prev_state = None
         self.lock = threading.Lock()

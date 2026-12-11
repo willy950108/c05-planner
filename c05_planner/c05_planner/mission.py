@@ -183,7 +183,7 @@ def load_prior_file(path, field, data=None):
 
 class Mission:
     def __init__(self, field=None, start="left", prior_file=None, mode="auto",
-                 run_time=RULES["run_time"], v_max=0.21, w_max=2.0,
+                 run_time=RULES["run_time"], v_max=0.21, w_max=2.0, cruise_v=0.0, cruise_clear=0.10, cruise_slow=0.40, speed_preset="",
                  stuck_time=5.0, replan_period=1.0, log=print, forward_only=False,
                  cam_offset=0.06, plan_speed=0.15, plan_slack=0.10, wd_time=4.0,
                  practice_conf=0.6, practice_misses=3, layout_memory=True, practice_match_conf=0.9,
@@ -212,6 +212,21 @@ class Mission:
         self.req_mode = mode            # auto | explore | prior
         self.run_time = run_time
         self.v_max, self.w_max = v_max, w_max
+        self.cruise_v = float(cruise_v or 0.0)   # v0.3.13: 0 = off
+        self.cruise_clear, self.cruise_slow, self.cruise_decel = cruise_clear, cruise_slow, 0.25
+        self.cruise_ticks = 0
+        self.turn_w_min = 0.25
+        # v0.3.13 speed presets (param speed_preset; "" = use v_max/w_max/cruise_v as given)
+        sp = str(speed_preset or "").strip().lower()
+        if sp in ("cruise", "fast", "fast_cruise"):
+            if sp.startswith("fast"):
+                self.v_max, self.w_max, self.turn_w_min = 0.22, 1.3, 0.35
+            if sp.endswith("cruise"):
+                self.cruise_v = 0.26 if sp == "fast_cruise" else 0.24
+            v_max, w_max = self.v_max, self.w_max
+        elif sp not in ("", "normal"):
+            log("speed_preset %r unknown -> normal" % sp)
+        self.speed_preset = sp or "normal"
         self.stuck_time = stuck_time
         self.replan_period = replan_period
         self.log_lines = []          # every log line with run time, for the run record
@@ -726,6 +741,8 @@ class Mission:
                     "relative_charge", "edge_cap")},
                 "photo_corr": {k: v for k, v in getattr(self.f, "photo_corr", {}).items() if k != "yellow_at"},
                 "time_cap_drops": getattr(self, "time_cap_drops", 0),
+                "cruise": {"preset": self.speed_preset, "v_max": self.v_max, "w_max": self.w_max,
+                           "cruise_v": self.cruise_v, "ticks": self.cruise_ticks},
                   "nearest_fallbacks": getattr(self, "nearest_fallbacks", 0), "slips": self.slips, "charges": self.charges,
                 "planner": {k: getattr(self.pl, k, None) for k in (
                     "yellow_bonus", "explore_discount", "hit_overhead", "max_attempts", "circle_keepout")},
@@ -1699,7 +1716,41 @@ class Mission:
             v = max(0.04, self.w_max / abs(k))
         if not self._arc_safe(pose, v, w, horizon=0.6, n=12):
             return None
+        if self.cruise_v > self.v_max and v >= self.v_max - 1e-6:
+            vc = self._cruise_speed(pose, alpha)
+            if vc > v and self._arc_safe(pose, vc, vc * k, horizon=0.6, n=12):
+                self.cruise_ticks += 1
+                return vc, vc * k
         return v, w
+
+    def _cruise_speed(self, pose, alpha):
+        """v0.3.13 cruise: above v_max only on a long straight, far from lines,
+        with the end of the path (target/turn) far enough to ramp back down.
+        Returns the allowed speed (<= v_max means no cruise)."""
+        x, y, yaw = pose
+        if abs(alpha) > 0.12 or self.f.clearance(x, y) < self.cruise_clear + self.pose_uncertainty():
+            return 0.0
+        # straight run left: path length until the first bend > 15 deg, or the end
+        run, px, py, hd = 0.0, x, y, yaw
+        for qx, qy in self.path:
+            d = math.hypot(qx - px, qy - py)
+            if d < 1e-3:
+                continue
+            h = math.atan2(qy - py, qx - px)
+            if abs(wrap(h - hd)) > 0.26:
+                break
+            # every 10 cm of the straight must also keep clear of lines
+            n = int(d / 0.10)
+            if any(self.f.clearance(px + (qx - px) * i / max(n, 1), py + (qy - py) * i / max(n, 1))
+                   < self.cruise_clear for i in range(1, n + 1)):
+                run += 0.0
+                break
+            run += d
+            px, py, hd = qx, qy, h
+        room = run - self.cruise_slow     # back to v_max this far before the bend/target
+        if room <= 0:
+            return 0.0
+        return min(self.cruise_v, math.sqrt(self.v_max ** 2 + 2 * self.cruise_decel * room))
 
     def _arc_safe(self, pose, v, w, horizon=0.5, n=10):
         x, y, yaw = pose
@@ -1758,10 +1809,11 @@ class Mission:
                 return -0.10, 0.0
         return self._best_arc(pose)
 
-    def _turn_rate(self, remaining, coast_tau=0.135, w_min=0.25):
+    def _turn_rate(self, remaining, coast_tau=0.135, w_min=None):
         """Pivot speed that lets the robot coast to the target heading:
         measured coast after a stop is ~0.135 s x w, so command
         w <= remaining / (coast_tau + 0.15) and never above w_max."""
+        w_min = self.turn_w_min if w_min is None else w_min
         return max(w_min, min(self.w_max, remaining / (coast_tau + 0.15)))
 
     def _best_arc(self, pose):

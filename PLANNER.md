@@ -1,4 +1,4 @@
-# C05 撞瓶規劃節點（c05_planner）v0.3.12
+# C05 撞瓶規劃節點（c05_planner）v0.3.13
 
 一套程式、兩種模式，共用計分板、規劃器、控制器。取代你們車上的 c05_motion（規劃＋控制那一層），
 底盤、RealSense、YOLO vision、IR 節點、Guard 照舊。**不修改你們任何原始檔。**
@@ -289,3 +289,23 @@ tools/  photo_to_coords.html 拍照匯入  c05_button.py 按鈕+燈  c05-button.
 | J | v0.3.12 預設（補正開） | 3 |
 | J0 | J ＋ `photo_correct:=false prior_clamp:=0.0`（= v0.3.11） | 2 |
 探索模式不受影響（不讀照片）。
+
+## v0.3.13 變更（加速，兩組都預設關）
+OpenCR 韌體上限已從 0.22 改成 0.30，所以車子真的跑得到 0.22 以上。
+
+| 補丁 | 參數 | 預設 | 說明 |
+|---|---|---|---|
+| 速度預設組 | `speed_preset` | 空白（= normal） | `normal` 不變（0.18／1.0）。`cruise`：直線加速到 0.24。`fast`：整體 0.22、轉向 1.3、轉向收尾最低轉速 0.25→0.35。`fast_cruise`：fast ＋直線 0.26。 |
+| 直線加速 | `cruise_v` | 0（關） | 只在：車頭已對準（偏差 < 7°）、離黑線有 10 cm＋定位誤差、前方直線（彎 < 15°）還很長時加速。轉彎點或目標前 40 cm（`cruise_slow`）已經減回一般速度（減速 0.25 m/s²）。|
+| 不變的 | — | — | 撞瓶最後一段（plow approach／相對衝刺）、黑線檢查、路線估時（`plan_speed` 0.15，用實測平均速度，不會因為車速變快就排太多瓶子，之前 0.22 分數低就是這個原因，v0.2.5 已修）。 |
+| 紀錄 | — | — | 每趟紀錄 `cruise`（預設組、實際上限、加速了幾個 tick）；開機 log 印 `speed: preset …`。 |
+
+模擬（偵測 1.1 m、里程計雜訊，探索，19 趟各組，都沒出界）：normal 25.7、cruise 26.1、fast 29.4、fast_cruise 29.1。直線加速每趟只用到約 5～6 秒，所以差別小；主要的時間在轉向和對準，fast 有加快轉向。模擬比實車樂觀。
+
+### Pi 上要改的（一次就好）
+1. 我們的 Guard 設定 `~/ros2_ws/c05_ours/guard/profile.json`：`"speed_mps": 0.18` → `0.26`、`"turn_rps": 1.0` → `1.3`。這只是放寬 Guard 的上限，真正的速度由 planner 的預設組決定，normal 一樣是 0.18／1.0。
+2. `up.sh` 加兩處（repo 的 `pi/up.sh` 已改好）：讀 `~/ros2_ws/c05_ours/speed_preset` 檔，傳 `-p speed_preset:="$PRESET"`。
+3. 切換：`echo fast > ~/ros2_ws/c05_ours/speed_preset`（或 cruise／fast_cruise），刪掉檔或寫 normal 就回原本。
+
+### v0.3.13 實車測試（練習時）
+同擺法、換新電池：normal 1 趟、fast 1 趟（時間夠再 fast_cruise 1 趟）。fast 分數比較好才留。注意看 Guard log 有沒有擋下指令、轉向有沒有轉過頭。

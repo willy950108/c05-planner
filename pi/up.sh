@@ -22,6 +22,7 @@ TRIAL=/root/ros2_ws/c05-diamond-trial-09b6a3bc53
 TEAM=/root/C05-V6-fast-prepared-20261206
 STOCK_GUARD="python3 -B -m mission.v5_robot_guard --profile $TEAM/mission/config/v6_preview_profile.json"
 V_MAX=0.18; W_MAX=1.0          # must not exceed guard/profile.json speed_mps / turn_rps
+PRESET=$(cat $HOME/ros2_ws/c05_ours/speed_preset 2>/dev/null | tr -d "[:space:]")   # v0.3.13: normal|cruise|fast|fast_cruise (Guard profile must allow 0.26 / 1.3)
 ROS='source /opt/ros/humble/setup.bash'
 in_c() { docker exec $C bash -c "$ROS; $1"; }
 bg_c() { docker exec -d $C bash -c "$ROS; $1"; }
@@ -88,7 +89,7 @@ done
 CMD=/c05/v5/cmd_vel; [ $DRY = 1 ] && CMD=/c05_ours/dry_cmd
 IRSAFE=true; IRCOR=true; [ $NOIR = 1 ] && { IRSAFE=false; IRCOR=false; }
 docker exec $C rm -f /tmp/c05_ours_planner.log
-bg_c "source $OURS/ws/install/setup.bash; exec ros2 run c05_planner planner --ros-args -p start:=$SIDE -p cmd_topic:=$CMD -p v_max:=$V_MAX -p w_max:=$W_MAX -p ir_safe:=$IRSAFE -p ir_correct:=$IRCOR -p mode:=$PMODE $([ $PMODE = auto ] && echo -p prior_file:=$OURS/bottles_prior.json) -p line_calib_file:=$OURS/line_calib.json -p line_correct:=$LINE -p run_log_dir:=$OURS/runs $([ -f $HOME/ros2_ws/c05_ours/field_ours.json ] && echo -p field_file:=$OURS/field_ours.json) > /tmp/c05_ours_planner.log 2>&1"
+bg_c "source $OURS/ws/install/setup.bash; exec ros2 run c05_planner planner --ros-args -p start:=$SIDE -p cmd_topic:=$CMD -p v_max:=$V_MAX -p w_max:=$W_MAX -p speed_preset:="$PRESET" -p ir_safe:=$IRSAFE -p ir_correct:=$IRCOR -p mode:=$PMODE $([ $PMODE = auto ] && echo -p prior_file:=$OURS/bottles_prior.json) -p line_calib_file:=$OURS/line_calib.json -p line_correct:=$LINE -p run_log_dir:=$OURS/runs $([ -f $HOME/ros2_ws/c05_ours/field_ours.json ] && echo -p field_file:=$OURS/field_ours.json) > /tmp/c05_ours_planner.log 2>&1"
 for i in $(seq 1 30); do
   if docker exec $C grep -q "ARMED" /tmp/c05_ours_planner.log 2>/dev/null; then
     say "$(docker exec $C grep ARMED /tmp/c05_ours_planner.log | tail -1 | sed 's/.*\]: //')"; break; fi
