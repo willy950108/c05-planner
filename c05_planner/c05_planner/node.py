@@ -82,6 +82,7 @@ class C05Planner(Node):
         p("on_the_way", 0.0)                    # v0.3.4: extra seconds allowed to take a bottle next to the route (0 = off)
         p("red_hunt", 5.0)                      # v0.3.4: 5 reds down, 6th never seen -> unseen ground worth this (0 = off)
         p("lap_right_up", False)                # v0.3.4: right start explores up the right side first
+        p("time_cap", False)                    # v0.3.5: give a bottle up for good after blue 5 / red 7 / yellow,green 9 s within 0.45 m
         p("reassoc_missing", True)              # v0.3.3: re-sighting near a missing/hit track = same bottle
         p("cap_merge", True)                    # v0.3.3: colour over its rule count -> merge/drop weakest track
         p("far_range", 0.0)                     # v0.3.3: >0: detections 1.3..far_range m may start tracks
@@ -129,7 +130,7 @@ class C05Planner(Node):
                          target_lock=g("target_lock"), no_spin=g("no_spin"), opportunistic=g("opportunistic"),
                          corner_approach=g("corner_approach"), corner_giveup=g("corner_giveup"),
                          endgame_s=g("endgame_s"), line_max_yaw_deg=g("line_max_yaw_deg"),
-                         field_clamp=g("field_clamp"), reassoc_missing=g("reassoc_missing"), confirm_fallen=g("confirm_fallen"), revisit_unconfirmed=g("revisit_unconfirmed"), collateral=g("collateral"), no_rehit=g("no_rehit"), armed_route=g("armed_route"), on_the_way=g("on_the_way"), red_hunt=g("red_hunt"), lap_right_up=g("lap_right_up"), cap_merge=g("cap_merge"), far_range=g("far_range"),
+                         field_clamp=g("field_clamp"), reassoc_missing=g("reassoc_missing"), confirm_fallen=g("confirm_fallen"), revisit_unconfirmed=g("revisit_unconfirmed"), collateral=g("collateral"), no_rehit=g("no_rehit"), armed_route=g("armed_route"), on_the_way=g("on_the_way"), red_hunt=g("red_hunt"), lap_right_up=g("lap_right_up"), time_cap=g("time_cap"), cap_merge=g("cap_merge"), far_range=g("far_range"),
                          glance=g("glance"), glance_deg=g("glance_deg"), glance_min_cells=g("glance_min_cells"),
                          glance_gap=g("glance_gap"), scan_mid=g("scan_mid"),
                          log=lambda s: self.get_logger().info(s))

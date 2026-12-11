@@ -185,7 +185,8 @@ class Mission:
                  field_clamp=True, cap_merge=True, far_range=0.0, reassoc_missing=True,
                  glance=True, glance_deg=40.0, glance_min_cells=20, glance_gap=6.0, scan_mid=True,
                  confirm_fallen=True, revisit_unconfirmed=False, collateral=True,
-                 no_rehit=True, armed_route=True, on_the_way=0.0, red_hunt=5.0, lap_right_up=False):
+                 no_rehit=True, armed_route=True, on_the_way=0.0, red_hunt=5.0, lap_right_up=False,
+                 time_cap=False):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file
@@ -207,6 +208,10 @@ class Mission:
         self.sb.no_rehit = no_rehit
         self.armed_route = armed_route    # v0.3.4: keep re-planning while armed, leave at once on start
         self._armed_plan_t = -99.0
+        # v0.3.5: total time near one target (< 0.45 m, never reset) before giving it up for good
+        self.time_cap = time_cap
+        self.time_caps = {"blue": 5.0, "red": 7.0, "yellow": 9.0, "green": 9.0}
+        self._cap_last = None
         self.on_the_way = on_the_way      # v0.3.4: s of extra time allowed for a bottle next to the route
         self._armed_path = None
         self.sb.revisit_unconfirmed = revisit_unconfirmed
@@ -804,8 +809,21 @@ class Mission:
                     self.next_leg = (nxt, self._plan_path((b.x, b.y, pose[2]), nxt))
             live = ("upright", "expected") + (("missing",) if self.sb.missing_candidates else ()) \
                 + (("fallen",) if self.sb.revisit_unconfirmed and getattr(b, "assumed", False) else ())
+            # v0.3.5: time cap per bottle (counts every tick within 0.45 m, backing off does not reset it)
+            if self.time_cap and b.state in live and d < 0.45:
+                dt = 0.0 if self._cap_last is None else min(0.2, max(0.0, now - self._cap_last))
+                b.engaged = getattr(b, "engaged", 0.0) + dt
+                if b.engaged > self.time_caps.get(b.color, 6.0):
+                    b.attempts = max(b.attempts, 99)
+                    self.log("time cap: giving up %s bottle at (%.2f, %.2f) after %.1f s close"
+                             % (b.color, b.x, b.y, b.engaged))
+                    self.target, self.path, self.dirty = None, [], True
+                    self._near_since = None
+                    b = None
             # v0.3.2 D: close to the target for corner_giveup s without a hit -> give up on it
-            if d < 0.30 and b.state in live and self.corner_giveup > 0:
+            if b is None:
+                pass
+            elif d < 0.30 and b.state in live and self.corner_giveup > 0:
                 if getattr(self, "_near_since", None) is None or self._near_ref is not b:
                     self._near_since, self._near_ref = now, b
                 elif now - self._near_since > self.corner_giveup:
@@ -858,6 +876,7 @@ class Mission:
                     self.log("opportunistic hit: %s at (%.2f, %.2f)" % (ob.color, ob.x, ob.y))
 
         self._now = now
+        self._cap_last = now
         # obstacle-zone route memory: remember how we drove in
         if self.zone_retrace and not self.forward_only:
             if self.f.in_zone(pose[0], pose[1]):
