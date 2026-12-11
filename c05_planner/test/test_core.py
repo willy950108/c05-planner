@@ -143,3 +143,26 @@ def test_watchdog_keeps_moving_when_planner_fails():
     r = Sim(lay, field=f, seed=2).run(m)
     assert r["out"] is None, r["out"]
     assert getattr(m, "wd_count", 0) >= 1
+
+
+def test_photo_correction_v0312():
+    """Photo-tool files are un-stretched, yellows snap to the diamonds and
+    slightly-outside bottles are pulled in instead of dropped."""
+    import json, os, tempfile
+    from c05_planner.field import Field
+    from c05_planner.mission import load_prior_file
+    f = Field()
+    bs = [{"id": "Q%d" % i, "color": "blue", "x_m": 0.5 + 0.4 * i, "y_m": 1.0} for i in range(5)]
+    bs += [{"id": "Y1", "color": "yellow", "x_m": 1.81, "y_m": 1.97},
+           {"id": "T1", "color": "blue", "x_m": 2.5, "y_m": 2.10},     # 10 cm above the top edge
+           {"id": "F1", "color": "blue", "x_m": 2.5, "y_m": 2.60}]     # far out: dropped
+    p = os.path.join(tempfile.mkdtemp(), "p.json")
+    json.dump({"source": "photo", "bottles": bs}, open(p, "w"))
+    b, prob = load_prior_file(p, f)
+    d = {x[3]: x for x in b}
+    assert d["Y1"][1:3] == (1.80, 1.82)
+    assert "F1" not in d and d["T1"][2] <= f.H - 0.05
+    assert abs(d["Q0"][1] - (0.065 + 0.957 * 0.5)) < 1e-9
+    f.photo_corr = dict(f.photo_corr, on=False, clamp=0.0)
+    b, prob = load_prior_file(p, f)
+    assert {x[3] for x in b} == {"Q0", "Q1", "Q2", "Q3", "Q4", "Y1"}

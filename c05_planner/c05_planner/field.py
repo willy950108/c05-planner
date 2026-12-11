@@ -125,6 +125,10 @@ class Field:
         self.lhw = cfg.get("line_half_width", 0.01)
         self.segments = {k: tuple(v) for k, v in cfg["segments"].items()}
         self.circle = tuple(cfg["circle"])
+        # v0.3.12 photo-map correction (photo_corr.py); node params override
+        from . import photo_corr as _pc
+        self.photo_corr = {"on": True, "x": _pc.DEFAULT_X, "y": _pc.DEFAULT_Y,
+                           "yellow_at": _pc.YELLOW_AT, "yellow_snap_r": 0.25, "clamp": 0.15}
         self.diamonds = [tuple(d) for d in cfg["diamonds"]]
         self.zones = cfg["zones"]
         self.starts = cfg["starts"]

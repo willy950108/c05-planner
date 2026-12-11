@@ -49,6 +49,12 @@ class C05Planner(Node):
         p = self.declare_parameter
         p("mode", "auto")                       # auto | explore | prior | practice (soft prior, comma-separated files ok)
         p("prior_file", "~/c05/bottles_prior.json")
+        p("photo_correct", True)                # v0.3.12: undo the wide-angle photo stretch
+        p("photo_corr_x", "0.065,0.957")        # x' = a + b*x (tools/fit_photo_corr.py)
+        p("photo_corr_y", "0.0049,0.930")       # y' = a + b*y
+        p("photo_yellow_at", "1.80,0.18;1.80,1.82")  # true yellow spots (diamond centres)
+        p("photo_yellow_snap", 0.25)            # m; 0 = no snap
+        p("prior_clamp", 0.15)                  # m; photo bottles this far outside are pulled in (0 = drop as before)
         p("start", "left")                      # left | right
         p("field_file", "")                     # ours or the team's c05/field.json
         p("run_time", 60.0)
@@ -132,6 +138,11 @@ class C05Planner(Node):
         field = Field.from_json(g("field_file"), **kw) if g("field_file") else Field(**kw)
         self.v_max, self.w_max = g("v_max"), g("w_max")
         self.forward_only = g("forward_only")
+        from .photo_corr import parse_pair, parse_points, DEFAULT_X, DEFAULT_Y
+        field.photo_corr = {"on": g("photo_correct"), "x": parse_pair(g("photo_corr_x"), DEFAULT_X),
+                            "y": parse_pair(g("photo_corr_y"), DEFAULT_Y),
+                            "yellow_at": parse_points(g("photo_yellow_at")),
+                            "yellow_snap_r": g("photo_yellow_snap"), "clamp": g("prior_clamp")}
         self.m = Mission(field=field, start=g("start"),
                          prior_file=",".join(os.path.expanduser(q.strip()) for q in g("prior_file").split(",")),
                          mode=g("mode"), run_time=g("run_time"),

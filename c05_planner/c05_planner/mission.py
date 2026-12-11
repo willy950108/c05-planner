@@ -13,6 +13,7 @@ import time
 
 from .field import Field, RULES, seg_point_dist
 from .scoreboard import Scoreboard
+from . import photo_corr
 from .planner import Planner, Camera
 
 COLOR_ALIASES = {"藍": "blue", "紅": "red", "黃": "yellow", "綠": "green",
@@ -162,9 +163,17 @@ def load_prior_file(path, field, data=None):
         if c is None:
             problems.append("bottle %d unknown color %r" % (i, b.get("color")))
             continue
-        if not (0 <= x <= field.W and 0 <= y <= field.H):
+        pc = getattr(field, "photo_corr", None) or {}
+        src = str(data.get("source", "")) if isinstance(data, dict) else ""
+        if src != "photo":
+            pc = dict(pc, on=False)     # only photo-tool files are corrected
+        r = photo_corr.correct(c, x, y, pc, field.W, field.H)
+        if r is None:
             problems.append("bottle %d outside field (%.2f, %.2f)" % (i, x, y))
             continue
+        x, y, note = r
+        if note:
+            problems.append("bottle %s %s %s" % (b.get("id") or i, c, note))
         out.append((c, x, y, b.get("id") or b.get("label")))
     if len(out) < 5:
         problems.append("only %d usable bottles" % len(out))
@@ -715,6 +724,7 @@ class Mission:
                     "drop_policy", "giveup_final", "glance_after_s", "circle_ortho",
                     "plow_reach", "plow_front", "plow_half", "line_max_total", "slip_detect",
                     "relative_charge", "edge_cap")},
+                "photo_corr": {k: v for k, v in getattr(self.f, "photo_corr", {}).items() if k != "yellow_at"},
                 "time_cap_drops": getattr(self, "time_cap_drops", 0),
                   "nearest_fallbacks": getattr(self, "nearest_fallbacks", 0), "slips": self.slips, "charges": self.charges,
                 "planner": {k: getattr(self.pl, k, None) for k in (
