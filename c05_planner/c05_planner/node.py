@@ -95,6 +95,8 @@ class C05Planner(Node):
         p("slip_detect", False)                 # v0.3.10: wheels slip (bottle under plow) -> wiggle + drop target
         p("plow_front", 0.11)                   # v0.3.10: robot centre -> plow face (m); set after the longer plow
         p("plow_half", 0.09)                    # v0.3.10: half width of the plow hit band (m)
+        p("relative_charge", True)              # v0.3.11: edge bottles: last leg from the camera's relative bearing/range
+        p("edge_cap", 5.0)                      # v0.3.11: time cap (s) for line-side / zone bottles (0 = normal caps)
         p("reassoc_missing", True)              # v0.3.3: re-sighting near a missing/hit track = same bottle
         p("cap_merge", True)                    # v0.3.3: colour over its rule count -> merge/drop weakest track
         p("far_range", 0.0)                     # v0.3.3: >0: detections 1.3..far_range m may start tracks
@@ -142,7 +144,7 @@ class C05Planner(Node):
                          target_lock=g("target_lock"), no_spin=g("no_spin"), opportunistic=g("opportunistic"),
                          corner_approach=g("corner_approach"), corner_giveup=g("corner_giveup"),
                          endgame_s=g("endgame_s"), line_max_yaw_deg=g("line_max_yaw_deg"),
-                         field_clamp=g("field_clamp"), reassoc_missing=g("reassoc_missing"), confirm_fallen=g("confirm_fallen"), revisit_unconfirmed=g("revisit_unconfirmed"), collateral=g("collateral"), no_rehit=g("no_rehit"), armed_route=g("armed_route"), on_the_way=g("on_the_way"), red_hunt=g("red_hunt"), lap_right_up=g("lap_right_up"), time_cap=g("time_cap"), soft_margin=g("soft_margin"), nudge=g("nudge"), drop_policy=g("drop_policy"), giveup_final=g("giveup_final"), glance_after_s=g("glance_after_s"), circle_ortho=g("circle_ortho"), plow_reach=g("plow_reach"), line_max_total=g("line_max_total"), confirm_down=g("confirm_down"), slip_detect=g("slip_detect"), plow_front=g("plow_front"), plow_half=g("plow_half"), cap_merge=g("cap_merge"), far_range=g("far_range"),
+                         field_clamp=g("field_clamp"), reassoc_missing=g("reassoc_missing"), confirm_fallen=g("confirm_fallen"), revisit_unconfirmed=g("revisit_unconfirmed"), collateral=g("collateral"), no_rehit=g("no_rehit"), armed_route=g("armed_route"), on_the_way=g("on_the_way"), red_hunt=g("red_hunt"), lap_right_up=g("lap_right_up"), time_cap=g("time_cap"), soft_margin=g("soft_margin"), nudge=g("nudge"), drop_policy=g("drop_policy"), giveup_final=g("giveup_final"), glance_after_s=g("glance_after_s"), circle_ortho=g("circle_ortho"), plow_reach=g("plow_reach"), line_max_total=g("line_max_total"), confirm_down=g("confirm_down"), slip_detect=g("slip_detect"), plow_front=g("plow_front"), plow_half=g("plow_half"), relative_charge=g("relative_charge"), edge_cap=g("edge_cap"), cap_merge=g("cap_merge"), far_range=g("far_range"),
                          glance=g("glance"), glance_deg=g("glance_deg"), glance_min_cells=g("glance_min_cells"),
                          glance_gap=g("glance_gap"), scan_mid=g("scan_mid"),
                          log=lambda s: self.get_logger().info(s))

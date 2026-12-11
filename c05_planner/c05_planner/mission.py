@@ -189,7 +189,8 @@ class Mission:
                  time_cap=True, soft_margin=0.0, nudge=False,
                  route_continue=False, giveup_final=True, glance_after_s=5.0, circle_ortho=True,
                  drop_policy="route", plow_reach=True, line_max_total=0.45, confirm_down=False,
-                 slip_detect=False, plow_front=None, plow_half=0.09):
+                 slip_detect=False, plow_front=None, plow_half=0.09,
+                 relative_charge=True, edge_cap=5.0):
         self.f = field or Field()
         # v0.3.9 (user 12-11): the circle only limits by the orthographic rule
         # (never the whole footprint inside it); no 50 cm blanket skip
@@ -288,6 +289,13 @@ class Mission:
         self._slip_hist = []
         self._wiggle = None
         self.slips = 0
+        # v0.3.11: line-side / corner bottles: last leg from the camera's relative
+        # bearing+range (not field coordinates), and a shorter time cap
+        self.relative_charge = relative_charge
+        self.edge_cap = edge_cap
+        self._charge_meas = None
+        self._charge = None
+        self.charges = 0
         if not glance:
             self.scan_mid = False   # glance:=false turns every extra look off (run 44)
         self.nudge = nudge          # v0.3.7: bend the path a little to hit a bottle 8-20 cm beside it
@@ -705,9 +713,10 @@ class Mission:
                     "near_line_hits", "reverse_turns", "zone_retrace", "layout_memory",
                     "time_cap", "nudge", "armed_route", "on_the_way", "glance", "scan_mid",
                     "drop_policy", "giveup_final", "glance_after_s", "circle_ortho",
-                    "plow_reach", "plow_front", "plow_half", "line_max_total", "slip_detect")},
+                    "plow_reach", "plow_front", "plow_half", "line_max_total", "slip_detect",
+                    "relative_charge", "edge_cap")},
                 "time_cap_drops": getattr(self, "time_cap_drops", 0),
-                  "nearest_fallbacks": getattr(self, "nearest_fallbacks", 0), "slips": self.slips,
+                  "nearest_fallbacks": getattr(self, "nearest_fallbacks", 0), "slips": self.slips, "charges": self.charges,
                 "planner": {k: getattr(self.pl, k, None) for k in (
                     "yellow_bonus", "explore_discount", "hit_overhead", "max_attempts", "circle_keepout")},
                 "layout": None if lm is None else {"chosen": lm.chosen, "scores": lm.scores,
@@ -853,7 +862,10 @@ class Mission:
             if self.time_cap and b.state in live and d < 0.45:
                 dt = 0.0 if self._cap_last is None else min(0.2, max(0.0, now - self._cap_last))
                 b.engaged = getattr(b, "engaged", 0.0) + dt
-                if b.engaged > self.time_caps.get(b.color, 6.0):
+                cap = self.time_caps.get(b.color, 6.0)
+                if self.edge_cap and self._edge_bottle(b):
+                    cap = min(cap, self.edge_cap)
+                if b.engaged > cap:
                     b.attempts = max(b.attempts, 99)
                     self.time_cap_drops = getattr(self, "time_cap_drops", 0) + 1
                     self.log("time cap: giving up %s bottle at (%.2f, %.2f) after %.1f s close"
@@ -1000,6 +1012,11 @@ class Mission:
         if self.target is None or self.dirty or now - self.last_replan > self.replan_period:
             self._replan(now, pose, tl)
 
+        if self.relative_charge:
+            ch = self._charge_step(now, pose, dets)
+            if ch is not None:
+                self.hist.append((now, pose[0], pose[1], ch[0], pose[2]))
+                return ch
         g = self._glance_step(now, pose, tl) if (self.glance or self.scan_mid) else None
         v, w = g if g is not None else self._follow(now, pose)
         if self.forward_only and v < 0:
@@ -1035,6 +1052,74 @@ class Mission:
             self.log("nudge: bending the path through %s at (%.2f, %.2f), %.0f cm to the side"
                      % (b.color, b.x, b.y, 100 * abs(lat)))
             return
+
+    def _edge_bottle(self, b):
+        """Next to a line (the normal centre margin can't reach it) or inside an obstacle zone."""
+        return self.f.clearance(b.x, b.y) < 0.03 or self.f.in_zone(b.x, b.y) is not None
+
+    def _charge_step(self, now, pose, dets):
+        """v0.3.11 relative charge. While the target (an edge bottle) is still
+        seen 35-65 cm away, remember the camera's bearing and range to it
+        (relative: ~2-3 cm, independent of the field pose error). Within 45 cm,
+        turn to that bearing and drive straight range - plow_front + 4 cm by
+        odometry (short, so odometry is good), then count it as a hit attempt."""
+        x, y, yaw = pose
+        t = self.target
+        ch = self._charge
+        if ch is not None:
+            b = ch["ref"]
+            if t is None or t.kind != "bottle" or t.ref is not b or b.state not in ("upright", "expected") \
+                    or now - ch["t0"] > 4.0:
+                self._charge = None
+                return None
+            err = wrap(ch["heading"] - yaw)
+            if not ch["aligned"]:
+                if abs(err) < 0.06:
+                    ch["aligned"], ch["odo0"] = True, getattr(self, "_odo_total", 0.0)
+                else:
+                    return 0.0, math.copysign(min(self.w_max, self._turn_rate(abs(err))), err)
+            done = getattr(self, "_odo_total", 0.0) - ch["odo0"]
+            nx, ny = x + 0.03 * math.cos(yaw), y + 0.03 * math.sin(yaw)
+            if done < ch["dist"] and not self._near_line_ok(nx, ny, 0.02) and done < 0.03:
+                self._charge = None          # blocked right away: no hit, let the normal approach try
+                b.charge_blocked = True
+                return None
+            if done >= ch["dist"] or not self._near_line_ok(nx, ny, 0.02):
+                self._charge = None
+                self.sb.mark_hit(b, now)
+                self.target, self.path, self.dirty = None, [], True
+                self.log("relative charge done: %.2f m driven at %s bottle (%.2f, %.2f)" % (done, b.color, b.x, b.y))
+                return 0.0, 0.0
+            return 0.10, max(-self.w_max, min(self.w_max, 2.0 * err))
+        if t is None or t.kind != "bottle" or not self._edge_bottle(t.ref) or getattr(t.ref, "charge_blocked", False):
+            self._charge_meas = None
+            return None
+        b = t.ref
+        best = None
+        for d in dets:
+            if d.get("color") != b.color:
+                continue
+            r = math.hypot(d["x"] - x, d["y"] - y)
+            if 0.35 <= r <= 0.65 and math.hypot(d["x"] - b.x, d["y"] - b.y) < 0.30:
+                if best is None or r < best[1]:
+                    best = (d, r)
+        if best is not None:
+            d, r = best
+            self._charge_meas = (now, yaw + wrap(math.atan2(d["y"] - y, d["x"] - x) - yaw), r,
+                                 getattr(self, "_odo_total", 0.0), b)
+        m = self._charge_meas
+        if m is None or m[4] is not b or now - m[0] > 1.5:
+            return None
+        if math.hypot(b.x - x, b.y - y) > 0.45:
+            return None
+        dist = m[2] - self.plow_front + 0.04 - (getattr(self, "_odo_total", 0.0) - m[3])
+        if dist <= 0.0:
+            return None
+        self._charge = {"ref": b, "heading": m[1], "dist": dist, "t0": now, "aligned": False, "odo0": 0.0}
+        self.charges += 1
+        self.log("relative charge at %s bottle: bearing %.0f deg, %.2f m to drive"
+                 % (b.color, math.degrees(wrap(m[1] - yaw)), dist))
+        return self._charge_step(now, pose, dets)
 
     def _touched(self, b, pad=0.06):
         """True if the robot footprint (+pad for pose error) covered the bottle

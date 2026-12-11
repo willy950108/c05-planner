@@ -39,8 +39,9 @@
 | `v0.3.8` | 紀錄加 `time_cap_drops`、PLANNER.md 實車測試計畫（A／A0／C／D） |
 | `v0.3.9` | 圓圈只照正投影（取消 50 cm 跳過）、目標掉了的三種接法 `drop_policy`、`giveup_final`、開場 5 秒不瞄、紀錄 `nearest_fallbacks` |
 | `v0.3.10` | B 組設預設、靠線瓶擋板碰到就好（plow_reach）、黑線校正上限 45 cm、glance:=false 連中場掃描一起關、倒瓶確認／打滑脫困（開關）、擋板尺寸參數 |
+| `v0.3.11` | 靠線／障礙區瓶子最後一段用鏡頭相對位置衝（relative_charge）、時間上限 5 秒（edge_cap） |
 
-之後每出一個新版本，就在 `main` 新增一個 commit，並建立分支 `version/v0.3.11` 指向它。
+之後每出一個新版本，就在 `main` 新增一個 commit，並建立分支 `version/v0.3.12` 指向它。
 
 在 GitHub 網頁上：點左上角的分支選單（顯示 `main` 的地方）就能切換到任何一版瀏覽或下載。
 
