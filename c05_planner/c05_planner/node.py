@@ -85,10 +85,16 @@ class C05Planner(Node):
         p("time_cap", True)                     # v0.3.5: give a bottle up for good after blue 5 / red 7 / yellow,green 9 s within 0.45 m
         p("soft_margin", 0.0)                   # v0.3.7: >0 (e.g. 0.12 m): legs keep off the lines (fewer Guard brakes)
         p("nudge", False)                       # v0.3.7: bend the path to hit a bottle 8-20 cm beside it
-        p("drop_policy", "nearest")             # v0.3.9: target dropped -> nearest | route (next planned stop) | best (points/s now)
-        p("giveup_final", False)                # v0.3.9: a bottle given up (3 s close, no hit) is not chased again
+        p("drop_policy", "route")               # v0.3.9: target dropped -> nearest | route (next planned stop) | best; v0.3.10 default route (group B)
+        p("giveup_final", True)                 # v0.3.9: a bottle given up (3 s close, no hit) is not chased again
         p("glance_after_s", 5.0)                # v0.3.9: no glance in the first N s (e.g. 5)
         p("circle_ortho", True)                 # v0.3.9: circle limited only by the orthographic rule (no 50 cm skip)
+        p("plow_reach", True)                   # v0.3.10: line-side final run only until the plow reaches the bottle
+        p("line_max_total", 0.45)               # v0.3.10: camera line correction total limit at the robot (was 0.25 m)
+        p("confirm_down", False)                # v0.3.10: down only if seen lying / 1.5 s unseen in view; guesses not scored
+        p("slip_detect", False)                 # v0.3.10: wheels slip (bottle under plow) -> wiggle + drop target
+        p("plow_front", 0.11)                   # v0.3.10: robot centre -> plow face (m); set after the longer plow
+        p("plow_half", 0.09)                    # v0.3.10: half width of the plow hit band (m)
         p("reassoc_missing", True)              # v0.3.3: re-sighting near a missing/hit track = same bottle
         p("cap_merge", True)                    # v0.3.3: colour over its rule count -> merge/drop weakest track
         p("far_range", 0.0)                     # v0.3.3: >0: detections 1.3..far_range m may start tracks
@@ -136,7 +142,7 @@ class C05Planner(Node):
                          target_lock=g("target_lock"), no_spin=g("no_spin"), opportunistic=g("opportunistic"),
                          corner_approach=g("corner_approach"), corner_giveup=g("corner_giveup"),
                          endgame_s=g("endgame_s"), line_max_yaw_deg=g("line_max_yaw_deg"),
-                         field_clamp=g("field_clamp"), reassoc_missing=g("reassoc_missing"), confirm_fallen=g("confirm_fallen"), revisit_unconfirmed=g("revisit_unconfirmed"), collateral=g("collateral"), no_rehit=g("no_rehit"), armed_route=g("armed_route"), on_the_way=g("on_the_way"), red_hunt=g("red_hunt"), lap_right_up=g("lap_right_up"), time_cap=g("time_cap"), soft_margin=g("soft_margin"), nudge=g("nudge"), drop_policy=g("drop_policy"), giveup_final=g("giveup_final"), glance_after_s=g("glance_after_s"), circle_ortho=g("circle_ortho"), cap_merge=g("cap_merge"), far_range=g("far_range"),
+                         field_clamp=g("field_clamp"), reassoc_missing=g("reassoc_missing"), confirm_fallen=g("confirm_fallen"), revisit_unconfirmed=g("revisit_unconfirmed"), collateral=g("collateral"), no_rehit=g("no_rehit"), armed_route=g("armed_route"), on_the_way=g("on_the_way"), red_hunt=g("red_hunt"), lap_right_up=g("lap_right_up"), time_cap=g("time_cap"), soft_margin=g("soft_margin"), nudge=g("nudge"), drop_policy=g("drop_policy"), giveup_final=g("giveup_final"), glance_after_s=g("glance_after_s"), circle_ortho=g("circle_ortho"), plow_reach=g("plow_reach"), line_max_total=g("line_max_total"), confirm_down=g("confirm_down"), slip_detect=g("slip_detect"), plow_front=g("plow_front"), plow_half=g("plow_half"), cap_merge=g("cap_merge"), far_range=g("far_range"),
                          glance=g("glance"), glance_deg=g("glance_deg"), glance_min_cells=g("glance_min_cells"),
                          glance_gap=g("glance_gap"), scan_mid=g("scan_mid"),
                          log=lambda s: self.get_logger().info(s))

@@ -187,8 +187,9 @@ class Mission:
                  confirm_fallen=True, revisit_unconfirmed=False, collateral=True,
                  no_rehit=True, armed_route=False, on_the_way=0.0, red_hunt=5.0, lap_right_up=False,
                  time_cap=True, soft_margin=0.0, nudge=False,
-                 route_continue=False, giveup_final=False, glance_after_s=5.0, circle_ortho=True,
-                 drop_policy="nearest"):
+                 route_continue=False, giveup_final=True, glance_after_s=5.0, circle_ortho=True,
+                 drop_policy="route", plow_reach=True, line_max_total=0.45, confirm_down=False,
+                 slip_detect=False, plow_front=None, plow_half=0.09):
         self.f = field or Field()
         # v0.3.9 (user 12-11): the circle only limits by the orthographic rule
         # (never the whole footprint inside it); no 50 cm blanket skip
@@ -214,6 +215,7 @@ class Mission:
         self.sb.reassoc_missing = reassoc_missing
         self.sb.confirm_fallen = confirm_fallen
         self.sb.no_rehit = no_rehit
+        self.sb.confirm_down = confirm_down
         self.armed_route = armed_route    # v0.3.4: keep re-planning while armed, leave at once on start
         self._armed_plan_t = -99.0
         # v0.3.5: total time near one target (< 0.45 m, never reset) before giving it up for good
@@ -277,6 +279,17 @@ class Mission:
         self.route_continue, self.giveup_final, self.glance_after_s = route_continue, giveup_final, glance_after_s
         # target dropped: "nearest" (v0.3.2), "route" (next stop of the plan), "best" (best points/s now)
         self.drop_policy = "route" if route_continue else drop_policy
+        # v0.3.10 (v0.3.9 batch): plow geometry, plow-only final approach, line limit, slip escape
+        self.plow_front = self.f.fp[0] if plow_front is None else plow_front   # centre -> plow face (m)
+        self.plow_half = plow_half
+        self.plow_reach = plow_reach
+        self.line_max_total = line_max_total
+        self.slip_detect = slip_detect
+        self._slip_hist = []
+        self._wiggle = None
+        self.slips = 0
+        if not glance:
+            self.scan_mid = False   # glance:=false turns every extra look off (run 44)
         self.nudge = nudge          # v0.3.7: bend the path a little to hit a bottle 8-20 cm beside it
         if circle_ortho:
             self.pl.circle_keepout = -self.f.circle[2]     # bottles anywhere outside... or on the circle: legality decides
@@ -414,7 +427,7 @@ class Mission:
 
     def line_update(self, pts, raw_pose, gate=0.15, min_inliers=8, gain=0.8,
                     max_step=0.02, max_turn=math.radians(0.7), lam=5.0, ang_tol=math.radians(8),
-                    max_total=0.25):
+                    max_total=None):
         """Camera black-line points (robot frame) -> pose correction.
         1) RANSAC fits up to 3 straight lines in the points (a shadow blob or
            the logo rarely forms a clean 2 cm straight line);
@@ -422,6 +435,8 @@ class Mission:
            frame; diamonds and circle excluded) in direction (+-15 deg) and
            distance (gate) - otherwise it is ignored;
         3) one damped Gauss-Newton point-to-line step on the matched points."""
+        if max_total is None:
+            max_total = getattr(self, "line_max_total", 0.25)
         if pts is None or len(pts) < min_inliers:
             return False
         x, y, yaw = self.corrected(raw_pose)
@@ -689,9 +704,10 @@ class Mission:
                     "v_max", "w_max", "forward_only", "plan_speed", "plan_slack", "wd_time",
                     "near_line_hits", "reverse_turns", "zone_retrace", "layout_memory",
                     "time_cap", "nudge", "armed_route", "on_the_way", "glance", "scan_mid",
-                    "drop_policy", "giveup_final", "glance_after_s", "circle_ortho")},
+                    "drop_policy", "giveup_final", "glance_after_s", "circle_ortho",
+                    "plow_reach", "plow_front", "plow_half", "line_max_total", "slip_detect")},
                 "time_cap_drops": getattr(self, "time_cap_drops", 0),
-                  "nearest_fallbacks": getattr(self, "nearest_fallbacks", 0),
+                  "nearest_fallbacks": getattr(self, "nearest_fallbacks", 0), "slips": self.slips,
                 "planner": {k: getattr(self.pl, k, None) for k in (
                     "yellow_bonus", "explore_discount", "hit_overhead", "max_attempts", "circle_keepout")},
                 "layout": None if lm is None else {"chosen": lm.chosen, "scores": lm.scores,
@@ -788,6 +804,8 @@ class Mission:
         pose = self.corrected(pose)
         if self._last_xy is not None:
             self.dist_since_fix += math.hypot(pose[0] - self._last_xy[0], pose[1] - self._last_xy[1])
+            self._odo_total = getattr(self, "_odo_total", 0.0) + math.hypot(pose[0] - self._last_xy[0],
+                                                                            pose[1] - self._last_xy[1])
         self._last_xy = (pose[0], pose[1])
         self.last_pose = pose
         tl = self.time_left(now)
@@ -917,6 +935,31 @@ class Mission:
                 cmd = self._retrace_step(pose)
                 if cmd is not None:
                     return cmd
+        # v0.3.10: wheel slip (bottle under the plow): odometry runs on but every
+        # bottle the camera sees stays at the same range -> wiggle free, drop the target
+        if self.slip_detect:
+            if self._wiggle:
+                while self._wiggle and now >= self._wiggle[0][0]:
+                    self._wiggle.pop(0)
+                if self._wiggle:
+                    return self._wiggle[0][1]
+            rmin = min((d["r"] for d in dets if d.get("color") != "fallen" and d.get("r", 9.0) < 1.3), default=None)
+            self._slip_hist.append((now, getattr(self, "_odo_total", 0.0), rmin))
+            self._slip_hist = [e for e in self._slip_hist if now - e[0] <= 2.5]
+            h = self._slip_hist
+            if len(h) >= 10 and now - h[0][0] >= 2.0 and h[-1][1] - h[0][1] >= 0.20:
+                rs = [e[2] for e in h if e[2] is not None]
+                if len(rs) >= 0.8 * len(h) and max(rs) - min(rs) < 0.04:
+                    self.slips += 1
+                    self.log("slip: odometry moved %.2f m but the camera range stayed %.2f m -> wiggle"
+                             % (h[-1][1] - h[0][1], rs[-1]))
+                    if self.target is not None and self.target.kind == "bottle":
+                        self.target.ref.attempts = max(self.target.ref.attempts, 99)
+                    self.target, self.path, self.dirty = None, [], True
+                    self._slip_hist = []
+                    self._wiggle = [(now + 0.5, (0.0, 1.0)), (now + 1.0, (0.0, -1.0)), (now + 1.5, (0.0, 1.0)),
+                                    (now + 1.8, (0.0, 0.0))]
+                    return self._wiggle[0][1]
         # recovery (anti-stuck) has priority
         if self.recover_until is not None:
             if now < self.recover_until[0]:
@@ -1209,13 +1252,14 @@ class Mission:
             return a.ref is b.ref
         return a.ref == b.ref
 
-    def _in_plow(self, pose, b, half=0.09):
+    def _in_plow(self, pose, b, half=None):
         """Bottle inside the plow band in front of the robot: counts as a hit,
         no need to line the robot centre up with the bottle (plow ~24 cm)."""
         c, s = math.cos(pose[2]), math.sin(pose[2])
         dx, dy = b.x - pose[0], b.y - pose[1]
         fx, ly = c * dx + s * dy, -s * dx + c * dy
-        return -0.02 < fx < self.f.fp[0] + 0.035 and abs(ly) < half
+        half = self.plow_half if half is None else half
+        return -0.02 < fx < self.plow_front + 0.035 and abs(ly) < half
 
     def _plan_path(self, pose, node, nxt=None):
         """Path to node. For a bottle with a known next target, try one smooth
@@ -1382,9 +1426,16 @@ class Mission:
             return None
         if self.f.clearance(t.x, t.y) > 0:
             return None         # bottle not near a line: normal path does it
+        if self.plow_reach and self._in_plow(pose, t.ref):
+            return 0.08, 0.0    # already in the plow: nudge forward, the hit check counts it
         u = self.pose_uncertainty()
         hx, hy = (t.x - x) / d, (t.y - y) / d
-        steps = int((d + 0.06) / 0.02) + 1
+        run = d + 0.06
+        if self.plow_reach:
+            # v0.3.10: the plow face only has to pass the bottle centre by ~4 cm;
+            # the robot centre stays plow_front behind it (lines 15-20 cm short before)
+            run = max(0.0, d - self.plow_front + 0.04)
+        steps = int(run / 0.02) + 1
         if not all(self._near_line_ok(x + hx * 0.02 * k, y + hy * 0.02 * k, u) for k in range(steps + 1)):
             return None
         err = wrap(math.atan2(hy, hx) - yaw)

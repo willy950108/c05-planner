@@ -58,6 +58,8 @@ class Scoreboard:
         self.confirm_fallen = True       # run 27: 'down' only by time-out stays unconfirmed (no red bonus,
                                          # revived if seen standing)
         self.touched_fn = None           # run 29: fn(bottle) -> True if our footprint brushed it lately
+        self.confirm_down = False        # v0.3.10: 'gone after hit' needs 1.5 s continuously unseen in view;
+                                         # time-out guesses are not scored
         self.no_rehit = True             # v0.3.4: hit but still standing -> pick another target
         self.revisit_unconfirmed = False # unconfirmed bottles become cheap targets again (sim: -2.5 pts in photo mode)
         self.rules = rules
@@ -97,8 +99,11 @@ class Scoreboard:
     def unconfirmed(self):
         return [b for b in self.bottles if b.state == "fallen" and getattr(b, "assumed", False)]
 
+    def _scored(self, b):
+        return b.state == "fallen" and not (self.confirm_down and getattr(b, "assumed", False))
+
     def score(self):
-        s = sum(self.value(b.color) for b in self.bottles if b.state == "fallen")
+        s = sum(self.value(b.color) for b in self.bottles if self._scored(b))
         if self.fallen_count("red", confirmed=True) >= self.rules["counts"]["red"]:
             s += self.rules["red_bonus"]
         return s
@@ -127,7 +132,7 @@ class Scoreboard:
     def attempt_score(self):
         """Points of the current attempt (rules: the second attempt starts from 0)."""
         s = sum(self.value(b.color) for b in self.bottles
-                if b.state == "fallen" and not getattr(b, "counted_before", False))
+                if self._scored(b) and not getattr(b, "counted_before", False))
         if self.reds_confirmed(attempt=True) >= self.rules["counts"]["red"]:
             s += self.rules["red_bonus"]
         return s
@@ -276,7 +281,7 @@ class Scoreboard:
                         bt.miss_t0 = t0 = now
                     bt.miss_last = now
                     gone = now - t0 >= self.missing_time
-                    if bt.state == "hit_pending" and bt.misses >= 3:
+                    if bt.state == "hit_pending" and (gone if self.confirm_down else bt.misses >= 3):
                         self._set(bt, "fallen", now, "gone after hit")
                     elif bt.state in ("expected", "upright") and gone:
                         self._set(bt, "missing", now, "not seen for %.1f s in view" % (now - t0))
