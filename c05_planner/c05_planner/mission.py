@@ -185,8 +185,8 @@ class Mission:
                  field_clamp=True, cap_merge=True, far_range=0.0, reassoc_missing=True,
                  glance=True, glance_deg=40.0, glance_min_cells=20, glance_gap=6.0, scan_mid=True,
                  confirm_fallen=True, revisit_unconfirmed=False, collateral=True,
-                 no_rehit=True, armed_route=True, on_the_way=0.0, red_hunt=5.0, lap_right_up=False,
-                 time_cap=False):
+                 no_rehit=True, armed_route=False, on_the_way=0.0, red_hunt=5.0, lap_right_up=False,
+                 time_cap=True):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file

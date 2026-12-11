@@ -1,4 +1,4 @@
-# C05 撞瓶規劃節點（c05_planner）v0.3.5
+# C05 撞瓶規劃節點（c05_planner）v0.3.6
 
 一套程式、兩種模式，共用計分板、規劃器、控制器。取代你們車上的 c05_motion（規劃＋控制那一層），
 底盤、RealSense、YOLO vision、IR 節點、Guard 照舊。**不修改你們任何原始檔。**
@@ -178,3 +178,8 @@ tools/  photo_to_coords.html 拍照匯入  c05_button.py 按鈕+燈  c05-button.
 - B：A ＋ `on_the_way:=1.0`
 - C：A ＋ `planner_params:='{"yellow_bonus": 8}'`
 - 任何一組都可以再加 `time_cap:=true`
+
+## v0.3.6 變更（使用者 12-11 早上決定）
+- `armed_route` 預設改回**關**：出發方式回到 v0.3.3（出發後才規劃），實車上 v0.3.4 的出發會多走冤枉路。
+- `time_cap` 預設改成**開**：藍 5 秒、紅 7 秒、黃／綠 9 秒。
+- 其他開關不變。新版本是補強，不拿掉舊版的優點；要退回舊行為都可以用開關。

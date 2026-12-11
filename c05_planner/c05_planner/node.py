@@ -78,11 +78,11 @@ class C05Planner(Node):
         p("revisit_unconfirmed", False)         # v0.3.3: go back for unconfirmed bottles (sim: costs points)
         p("collateral", True)                   # v0.3.3: lost right after we brushed it = knocked (unconfirmed), not missing
         p("no_rehit", True)                     # v0.3.4: hit but still standing -> another target
-        p("armed_route", True)                  # v0.3.4: re-plan while armed from the camera, leave at once
+        p("armed_route", False)                 # v0.3.4: re-plan while armed from the camera, leave at once
         p("on_the_way", 0.0)                    # v0.3.4: extra seconds allowed to take a bottle next to the route (0 = off)
         p("red_hunt", 5.0)                      # v0.3.4: 5 reds down, 6th never seen -> unseen ground worth this (0 = off)
         p("lap_right_up", False)                # v0.3.4: right start explores up the right side first
-        p("time_cap", False)                    # v0.3.5: give a bottle up for good after blue 5 / red 7 / yellow,green 9 s within 0.45 m
+        p("time_cap", True)                     # v0.3.5: give a bottle up for good after blue 5 / red 7 / yellow,green 9 s within 0.45 m
         p("reassoc_missing", True)              # v0.3.3: re-sighting near a missing/hit track = same bottle
         p("cap_merge", True)                    # v0.3.3: colour over its rule count -> merge/drop weakest track
         p("far_range", 0.0)                     # v0.3.3: >0: detections 1.3..far_range m may start tracks
