@@ -311,3 +311,4 @@ OpenCR 韌體上限已從 0.22 改成 0.30，所以車子真的跑得到 0.22 �
 同擺法、換新電池：normal 1 趟、fast 1 趟（時間夠再 fast_cruise 1 趟）。fast 分數比較好才留。注意看 Guard log 有沒有擋下指令、轉向有沒有轉過頭。
 
 （注意：Pi 上另有一版在 Pi 直接改的「v0.3.13」（按鈕、蜂鳴器、startkey 等），沒推上 GitHub。為了不撞名，這個加速版叫 v0.3.14-speed；要裝到 Pi 那版上，用 `patches/v0.3.14-speed.patch`。）
+GitHub 上的分支 `version/v0.3.13` 是這個加速版的舊名（proxy 不讓刪分支），不是 Pi 上那版 v0.3.13；請用 `version/v0.3.14-speed`。
