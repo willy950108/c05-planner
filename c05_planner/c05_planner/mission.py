@@ -212,11 +212,11 @@ class Mission:
         self.req_mode = mode            # auto | explore | prior
         self.run_time = run_time
         self.v_max, self.w_max = v_max, w_max
-        self.cruise_v = float(cruise_v or 0.0)   # v0.3.13: 0 = off
+        self.cruise_v = float(cruise_v or 0.0)   # v0.3.14-speed: 0 = off
         self.cruise_clear, self.cruise_slow, self.cruise_decel = cruise_clear, cruise_slow, 0.25
         self.cruise_ticks = 0
         self.turn_w_min = 0.25
-        # v0.3.13 speed presets (param speed_preset; "" = use v_max/w_max/cruise_v as given)
+        # v0.3.14-speed speed presets (param speed_preset; "" = use v_max/w_max/cruise_v as given)
         sp = str(speed_preset or "").strip().lower()
         if sp in ("cruise", "fast", "fast_cruise"):
             if sp.startswith("fast"):
@@ -1724,7 +1724,7 @@ class Mission:
         return v, w
 
     def _cruise_speed(self, pose, alpha):
-        """v0.3.13 cruise: above v_max only on a long straight, far from lines,
+        """v0.3.14-speed cruise: above v_max only on a long straight, far from lines,
         with the end of the path (target/turn) far enough to ramp back down.
         Returns the allowed speed (<= v_max means no cruise)."""
         x, y, yaw = pose

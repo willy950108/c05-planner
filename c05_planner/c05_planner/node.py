@@ -49,8 +49,8 @@ class C05Planner(Node):
         p = self.declare_parameter
         p("mode", "auto")                       # auto | explore | prior | practice (soft prior, comma-separated files ok)
         p("prior_file", "~/c05/bottles_prior.json")
-        p("speed_preset", "")                   # v0.3.13: "" normal | cruise | fast | fast_cruise (overrides v_max/w_max/cruise_v)
-        p("cruise_v", 0.0)                      # v0.3.13: >v_max = faster on long clear straights (0 = off)
+        p("speed_preset", "")                   # v0.3.14-speed: "" normal | cruise | fast | fast_cruise (overrides v_max/w_max/cruise_v)
+        p("cruise_v", 0.0)                      # v0.3.14-speed: >v_max = faster on long clear straights (0 = off)
         p("cruise_clear", 0.10)                 # m of line slack (plus pose uncertainty) needed to cruise
         p("cruise_slow", 0.40)                  # m: back at v_max this far before a bend / the target
         p("photo_correct", True)                # v0.3.12: undo the wide-angle photo stretch
@@ -173,7 +173,7 @@ class C05Planner(Node):
         except ValueError as e:
             self.get_logger().error("planner_params not JSON: %r" % (e,))
         self.m.sb.strict_missing = g("strict_missing")
-        # v0.3.13: the node's own clamp must allow the preset / cruise speed
+        # v0.3.14-speed: the node's own clamp must allow the preset / cruise speed
         self.v_max, self.w_max = max(self.m.v_max, self.m.cruise_v), self.m.w_max
         self.get_logger().info("speed: preset %s v_max %.2f w_max %.2f cruise %.2f" % (
             self.m.speed_preset, self.m.v_max, self.m.w_max, self.m.cruise_v))

@@ -22,7 +22,7 @@ TRIAL=/root/ros2_ws/c05-diamond-trial-09b6a3bc53
 TEAM=/root/C05-V6-fast-prepared-20261206
 STOCK_GUARD="python3 -B -m mission.v5_robot_guard --profile $TEAM/mission/config/v6_preview_profile.json"
 V_MAX=0.18; W_MAX=1.0          # must not exceed guard/profile.json speed_mps / turn_rps
-PRESET=$(cat $HOME/ros2_ws/c05_ours/speed_preset 2>/dev/null | tr -d "[:space:]")   # v0.3.13: normal|cruise|fast|fast_cruise (Guard profile must allow 0.26 / 1.3)
+PRESET=$(cat $HOME/ros2_ws/c05_ours/speed_preset 2>/dev/null | tr -d "[:space:]")   # v0.3.14-speed: normal|cruise|fast|fast_cruise (Guard profile must allow 0.26 / 1.3)
 ROS='source /opt/ros/humble/setup.bash'
 in_c() { docker exec $C bash -c "$ROS; $1"; }
 bg_c() { docker exec -d $C bash -c "$ROS; $1"; }

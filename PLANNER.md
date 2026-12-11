@@ -1,4 +1,4 @@
-# C05 撞瓶規劃節點（c05_planner）v0.3.13
+# C05 撞瓶規劃節點（c05_planner）v0.3.14-speed
 
 一套程式、兩種模式，共用計分板、規劃器、控制器。取代你們車上的 c05_motion（規劃＋控制那一層），
 底盤、RealSense、YOLO vision、IR 節點、Guard 照舊。**不修改你們任何原始檔。**
@@ -290,7 +290,7 @@ tools/  photo_to_coords.html 拍照匯入  c05_button.py 按鈕+燈  c05-button.
 | J0 | J ＋ `photo_correct:=false prior_clamp:=0.0`（= v0.3.11） | 2 |
 探索模式不受影響（不讀照片）。
 
-## v0.3.13 變更（加速，兩組都預設關）
+## v0.3.14-speed 變更（加速，兩組都預設關）
 OpenCR 韌體上限已從 0.22 改成 0.30，所以車子真的跑得到 0.22 以上。
 
 | 補丁 | 參數 | 預設 | 說明 |
@@ -307,5 +307,7 @@ OpenCR 韌體上限已從 0.22 改成 0.30，所以車子真的跑得到 0.22 �
 2. `up.sh` 加兩處（repo 的 `pi/up.sh` 已改好）：讀 `~/ros2_ws/c05_ours/speed_preset` 檔，傳 `-p speed_preset:="$PRESET"`。
 3. 切換：`echo fast > ~/ros2_ws/c05_ours/speed_preset`（或 cruise／fast_cruise），刪掉檔或寫 normal 就回原本。
 
-### v0.3.13 實車測試（練習時）
+### v0.3.14-speed 實車測試（練習時）
 同擺法、換新電池：normal 1 趟、fast 1 趟（時間夠再 fast_cruise 1 趟）。fast 分數比較好才留。注意看 Guard log 有沒有擋下指令、轉向有沒有轉過頭。
+
+（注意：Pi 上另有一版在 Pi 直接改的「v0.3.13」（按鈕、蜂鳴器、startkey 等），沒推上 GitHub。為了不撞名，這個加速版叫 v0.3.14-speed；要裝到 Pi 那版上，用 `patches/v0.3.14-speed.patch`。）
