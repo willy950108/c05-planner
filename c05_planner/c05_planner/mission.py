@@ -186,7 +186,7 @@ class Mission:
                  glance=True, glance_deg=40.0, glance_min_cells=20, glance_gap=6.0, scan_mid=True,
                  confirm_fallen=True, revisit_unconfirmed=False, collateral=True,
                  no_rehit=True, armed_route=False, on_the_way=0.0, red_hunt=5.0, lap_right_up=False,
-                 time_cap=True):
+                 time_cap=True, soft_margin=0.0, nudge=False):
         self.f = field or Field()
         self.start_name = start
         self.prior_file = prior_file
@@ -262,6 +262,9 @@ class Mission:
         self.plan_speed, self.plan_slack = plan_speed, plan_slack
         self.pl = Planner(self.f, self.sb, self.cam, v=min(v_max * 0.9, plan_speed),
                           w=min(w_max * 0.8, 0.8), hit_overhead=0.8)
+        if soft_margin > 0:
+            self.pl.grid.apply_soft_margin(soft_margin)   # v0.3.7: keep ordinary legs off the lines
+        self.nudge = nudge          # v0.3.7: bend the path a little to hit a bottle 8-20 cm beside it
         self.pl.red_hunt = red_hunt               # v0.3.4: value of finding the last red (6th red + bonus)
         self.pl.lap_right_up = lap_right_up       # v0.3.4: right start sweeps up the right side first
         self.state = "init"
@@ -877,6 +880,8 @@ class Mission:
 
         self._now = now
         self._cap_last = now
+        if self.nudge and self.target is not None and self.path:
+            self._nudge(pose)
         # obstacle-zone route memory: remember how we drove in
         if self.zone_retrace and not self.forward_only:
             if self.f.in_zone(pose[0], pose[1]):
@@ -938,6 +943,34 @@ class Mission:
         return v, w
 
     # ---------------------------------------------------------------- helpers
+    def _nudge(self, pose):
+        """v0.3.7 (run 32: a red passed 10-15 cm beside the plow): a standing
+        bottle 20-50 cm ahead and 8-20 cm to the side gets a small bend of the
+        path through it, if both legs stay legal. Target and route unchanged."""
+        x, y, yaw = pose
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        tref = self.target.ref if self.target.kind == "bottle" else None
+        for b in self.sb.bottles:
+            if b is tref or b.state not in ("upright", "expected") or getattr(b, "nudged", False):
+                continue
+            dx, dy = b.x - x, b.y - y
+            fw, lat = c * dx + s_ * dy, -s_ * dx + c * dy
+            if not (0.20 <= fw <= 0.50 and 0.08 <= abs(lat) <= 0.20):
+                continue
+            # rejoin the current path at least 30 cm past the bottle
+            k = next((i for i, q in enumerate(self.path)
+                      if c * (q[0] - x) + s_ * (q[1] - y) > fw + 0.30), None)
+            if k is None:
+                continue
+            ex, ey = b.x + 0.06 * c, b.y + 0.06 * s_
+            if not (self.f.segment_legal((x, y), (ex, ey)) and self.f.segment_legal((ex, ey), self.path[k])):
+                continue
+            b.nudged = True
+            self.path = self._smooth_path(pose, [(x, y), (b.x, b.y), (ex, ey)] + list(self.path[k:]))
+            self.log("nudge: bending the path through %s at (%.2f, %.2f), %.0f cm to the side"
+                     % (b.color, b.x, b.y, 100 * abs(lat)))
+            return
+
     def _touched(self, b, pad=0.06):
         """True if the robot footprint (+pad for pose error) covered the bottle
         in the last 12 s."""

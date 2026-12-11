@@ -25,6 +25,16 @@ class Grid:
                     if self.free[i][j] and field.pivot_clearance((i + 0.5) * res, (j + 0.5) * res) < 0:
                         self.w[i][j] = 2.5
 
+    def apply_soft_margin(self, margin=0.12, weight=1.6):
+        """v0.3.7: cells within `margin` of the legal edge (near any line) cost
+        more, so ordinary legs keep off the walls (fewer Guard brakes); a
+        bottle near a line is still reachable."""
+        for i in range(self.nx):
+            for j in range(self.ny):
+                if self.free[i][j] and self.f.clearance((i + 0.5) * self.res, (j + 0.5) * self.res) < margin:
+                    self.w[i][j] = max(self.w[i][j], weight)
+        self._cache.clear()
+
     def cell(self, x, y):
         i = min(self.nx - 1, max(0, int(x / self.res)))
         j = min(self.ny - 1, max(0, int(y / self.res)))
