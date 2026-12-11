@@ -247,6 +247,12 @@ class Field:
         d = math.hypot(x - cx, y - cy)
         if self.circle_mode == "line" and d < r + self.lhw + slack:
             return False
+        if self.circle_mode != "line":
+            # v0.3.9: orthographic rule; keep the believed pose far enough from
+            # 'whole robot inside' to cover the current position uncertainty
+            near = math.hypot(min(self.fp[0], self.fp[1]), self.fp[2])
+            if d < r - near + getattr(self, "pose_unc", 0.0):
+                return False
         return True
 
     def legal(self, x, y):

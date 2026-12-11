@@ -1,4 +1,4 @@
-# C05 撞瓶規劃節點（c05_planner）v0.3.8
+# C05 撞瓶規劃節點（c05_planner）v0.3.9
 
 一套程式、兩種模式，共用計分板、規劃器、控制器。取代你們車上的 c05_motion（規劃＋控制那一層），
 底盤、RealSense、YOLO vision、IR 節點、Guard 照舊。**不修改你們任何原始檔。**
@@ -204,3 +204,24 @@ tools/  photo_to_coords.html 拍照匯入  c05_button.py 按鈕+燈  c05-button.
 | D | A ＋ `planner_params:='{"yellow_bonus": 8}'` | 黃瓶加權 |
 
 `soft_margin` 不測（使用者喜歡 v0.3.4 靠黑線走的方式）。
+
+## v0.3.9 變更（12-11 中午討論後；以 v0.3.8 為基礎）
+| 補丁 | 參數 | 預設 | 說明 |
+|---|---|---|---|
+| 圓圈只照正投影 | `circle_ortho` | 開 | 取消「離圓心 50 cm 內的瓶子都跳過」。現在只限制「整台車不能在圓圈裡」，再留 10 cm 緩衝。控制端還會依目前的定位誤差（離上次黑線校正越久越大，最多 7 cm）再保守一點。靠黑線走、順順進出障礙區的方式不變。 |
+| 目標掉了怎麼接 | `drop_policy` | `nearest` | `nearest`＝v0.3.2 的做法（最近的瓶子）；`route`＝接原本路線的下一站；`best`＝用當下看到和記得的瓶子，挑「分數 ÷ 時間」最高的（紅瓶能湊滿 6 支會加 +3）。 |
+| 放棄過的不再追 | `giveup_final` | 關 | 靠近 3 秒沒撞到而放棄的瓶子，不再回頭追。 |
+| 開場不瞄 | `glance_after_s` | 5 秒 | 開場 5 秒內不做「靠牆瞄一眼」（原本 2.2 秒就轉，造成開場繞路）。 |
+| 紀錄 | — | — | 狀態和紀錄加 `nearest_fallbacks`（這趟抓最近瓶子幾次），紀錄的 params 也記下 drop_policy 等開關。 |
+
+模擬（探索，6 種子×左右）：nearest 29.8、route 29.9、best 28.5、route＋放棄不追＋開場不瞄 29.3；圓圈正投影 27.2 vs 舊 26.8。差距都在誤差內，以實車為準。
+
+### v0.3.9 實車測試計畫（每組 6 趟：探索 3、地圖 3；同一個擺法，每趟換新電池）
+| 組 | 設定 |
+|---|---|
+| A | v0.3.9 預設 |
+| B | A ＋ `drop_policy:=route giveup_final:=true` |
+| C | A ＋ `drop_policy:=best giveup_final:=true` |
+| D（有時間再測） | 最好那組 ＋ `glance:=false` |
+地圖模式：照片工具下載的 bottles_prior.json（或 bottles_plans.json）放到 Pi，用 up.sh（不加 --explore）。
+建議加 `--line`（鏡頭黑線校正，12-10 已校正），定位比較準，圓圈和黑線的緩衝才有意義。

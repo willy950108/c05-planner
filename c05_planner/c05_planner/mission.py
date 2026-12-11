@@ -186,8 +186,16 @@ class Mission:
                  glance=True, glance_deg=40.0, glance_min_cells=20, glance_gap=6.0, scan_mid=True,
                  confirm_fallen=True, revisit_unconfirmed=False, collateral=True,
                  no_rehit=True, armed_route=False, on_the_way=0.0, red_hunt=5.0, lap_right_up=False,
-                 time_cap=True, soft_margin=0.0, nudge=False):
+                 time_cap=True, soft_margin=0.0, nudge=False,
+                 route_continue=False, giveup_final=False, glance_after_s=5.0, circle_ortho=True,
+                 drop_policy="nearest"):
         self.f = field or Field()
+        # v0.3.9 (user 12-11): the circle only limits by the orthographic rule
+        # (never the whole footprint inside it); no 50 cm blanket skip
+        self.circle_ortho = circle_ortho
+        if circle_ortho:
+            self.f.circle_mode = "footprint"
+            self.f.circle_margin = max(self.f.circle_margin, 0.10)   # >= 10 cm from 'whole robot inside'
         self.start_name = start
         self.prior_file = prior_file
         self.req_mode = mode            # auto | explore | prior
@@ -264,7 +272,14 @@ class Mission:
                           w=min(w_max * 0.8, 0.8), hit_overhead=0.8)
         if soft_margin > 0:
             self.pl.grid.apply_soft_margin(soft_margin)   # v0.3.7: keep ordinary legs off the lines
+        # v0.3.9 (runs 32-36 logs): keep the plan when a target drops instead of
+        # grabbing the nearest bottle; a given-up bottle stays given up; no glance at the start
+        self.route_continue, self.giveup_final, self.glance_after_s = route_continue, giveup_final, glance_after_s
+        # target dropped: "nearest" (v0.3.2), "route" (next stop of the plan), "best" (best points/s now)
+        self.drop_policy = "route" if route_continue else drop_policy
         self.nudge = nudge          # v0.3.7: bend the path a little to hit a bottle 8-20 cm beside it
+        if circle_ortho:
+            self.pl.circle_keepout = -self.f.circle[2]     # bottles anywhere outside... or on the circle: legality decides
         self.pl.red_hunt = red_hunt               # v0.3.4: value of finding the last red (6th red + bonus)
         self.pl.lap_right_up = lap_right_up       # v0.3.4: right start sweeps up the right side first
         self.state = "init"
@@ -673,8 +688,10 @@ class Mission:
                 "params": {k: getattr(self, k, None) for k in (
                     "v_max", "w_max", "forward_only", "plan_speed", "plan_slack", "wd_time",
                     "near_line_hits", "reverse_turns", "zone_retrace", "layout_memory",
-                    "time_cap", "nudge", "armed_route", "on_the_way", "glance", "scan_mid")},
+                    "time_cap", "nudge", "armed_route", "on_the_way", "glance", "scan_mid",
+                    "drop_policy", "giveup_final", "glance_after_s", "circle_ortho")},
                 "time_cap_drops": getattr(self, "time_cap_drops", 0),
+                  "nearest_fallbacks": getattr(self, "nearest_fallbacks", 0),
                 "planner": {k: getattr(self.pl, k, None) for k in (
                     "yellow_bonus", "explore_discount", "hit_overhead", "max_attempts", "circle_keepout")},
                 "layout": None if lm is None else {"chosen": lm.chosen, "scores": lm.scores,
@@ -833,7 +850,7 @@ class Mission:
                 if getattr(self, "_near_since", None) is None or self._near_ref is not b:
                     self._near_since, self._near_ref = now, b
                 elif now - self._near_since > self.corner_giveup:
-                    b.attempts += 1
+                    b.attempts = max(b.attempts, 99) if self.giveup_final else b.attempts + 1
                     self.log("gave up on %s bottle at (%.2f, %.2f): %.1f s close without a hit"
                              % (b.color, b.x, b.y, now - self._near_since))
                     self._near_since = None
@@ -883,6 +900,8 @@ class Mission:
 
         self._now = now
         self._cap_last = now
+        if self.circle_ortho:
+            self.f.pose_unc = self.pose_uncertainty()
         if self.nudge and self.target is not None and self.path:
             self._nudge(pose)
         # obstacle-zone route memory: remember how we drove in
@@ -1026,6 +1045,8 @@ class Mission:
             return None
         if self.target is None or tl < 8.0 or self.sb.unseen_count() <= 0:
             return None
+        if self.glance_after_s and self.run_time - tl < self.glance_after_s:
+            return None     # v0.3.9: no glance right after the start (drive-then-turn at the start)
         if self.target.kind == "bottle" and math.hypot(self.target.x - x, self.target.y - y) < 0.45:
             return None     # never during a final approach
         if self.f.clearance(x, y) < 0.05:
@@ -1224,7 +1245,7 @@ class Mission:
             d = math.hypot(bx - ax, by - ay) or 1.0
             ex, ey = bx + 0.06 * (bx - ax) / d, by + 0.06 * (by - ay) / d
             cx, cy, cr = self.f.circle
-            if self.f.legal(ex, ey) and math.hypot(ex - cx, ey - cy) > cr + 0.15:
+            if self.f.legal(ex, ey) and (self.circle_ortho or math.hypot(ex - cx, ey - cy) > cr + 0.15):
                 p = p + [(ex, ey)]
         return p
 
@@ -1285,11 +1306,44 @@ class Mission:
         p = self._smooth_path(pose, list(p[:-1]) + [(ex, ey)])
         return list(p) + [(node.x, node.y)]
 
-    def _nearest_candidate(self, pose):
-        best, bd = None, 1e9
+    def _best_now(self, pose):
+        """v0.3.9: from what is known right now, the bottle with the most
+        points per second (travel + turn + hit), red bonus included when it
+        would complete the six."""
+        best, bv = None, 0.0
+        reds_done = self.sb.reds_done_for_plan()
         for b in self.sb.targets():
             if b.attempts >= self.pl.max_attempts:
                 continue
+            t = self.pl.travel(pose[:2], (b.x, b.y))
+            if t == float("inf"):
+                continue
+            t += self.pl.turn(pose[2], math.atan2(b.y - pose[1], b.x - pose[0])) + self.pl.hit_overhead
+            v = self.pl.bottle_value(b)
+            if b.color == "red" and reds_done + 1 >= self.sb.rules["counts"]["red"]:
+                v += self.sb.rules["red_bonus"] * b.conf
+            if v / max(0.3, t) > bv:
+                best, bv = b, v / max(0.3, t)
+        return best
+
+    def _next_planned(self, pose):
+        live = ("upright", "expected") + (("missing",) if self.sb.missing_candidates else ())
+        for n in self.route:
+            if n.kind == "bottle":
+                if n.ref.state in live and n.ref.attempts < self.pl.max_attempts:
+                    return n
+            elif n.kind == "explore":
+                return n
+        return None
+
+    def _nearest_candidate(self, pose):
+        best, bd = None, 1e9
+        cx, cy, cr = self.f.circle
+        for b in self.sb.targets():
+            if b.attempts >= self.pl.max_attempts:
+                continue
+            if self.drop_policy != "nearest" and math.hypot(b.x - cx, b.y - cy) < cr + self.pl.circle_keepout:
+                continue      # same rule as the planner
             d = self.pl.travel(pose[:2], (b.x, b.y))
             if d < bd:
                 best, bd = b, d
@@ -1346,6 +1400,27 @@ class Mission:
         if self.target is not None and not self.path:
             err = wrap(math.atan2(self.target.y - y, self.target.x - x) - yaw)
             return 0.0, math.copysign(min(0.6, self._turn_rate(abs(err))), err) if abs(err) > 0.1 else 0.0
+        if self.target is None and self.drop_policy == "best":
+            nb = self._best_now(pose)
+            if nb is not None:
+                from .planner import Node
+                self.target = Node("bottle", nb.x, nb.y, self.pl.bottle_value(nb), ref=nb, color=nb.color)
+                self.route, self.last_switch = [self.target], now
+                self.path = self._plan_path(pose, self.target) or []
+                self.log("target dropped: best points/s now is %s at (%.2f, %.2f)" % (nb.color, nb.x, nb.y))
+                return 0.0, 0.0
+        if self.target is None and self.drop_policy == "route":
+            # v0.3.9: the last plan still lists what comes next: take its next
+            # live stop instead of the nearest bottle (the planner thread will
+            # confirm or replace it a moment later)
+            nxt = self._next_planned(pose)
+            if nxt is not None:
+                self.target, self.last_switch = nxt, now
+                self.route = [n for n in self.route if n is nxt or self.route.index(n) > self.route.index(nxt)]
+                self.path = self._plan_path(pose, nxt, self.route[1] if len(self.route) > 1 else None) or []
+                self.log("target dropped: continuing with the planned next stop (%s at %.2f, %.2f)"
+                         % (nxt.color or nxt.kind, nxt.x, nxt.y))
+                return 0.0, 0.0
         if self.target is None:
             if self.no_spin:
                 nb = self._nearest_candidate(pose)
@@ -1355,6 +1430,7 @@ class Mission:
                     self.route = [self.target]
                     self.last_switch = now
                     self.path = self._plan_path(pose, self.target) or []
+                    self.nearest_fallbacks = getattr(self, "nearest_fallbacks", 0) + 1
                     self.log("no route: heading for the nearest bottle (%s at %.2f, %.2f)" % (nb.color, nb.x, nb.y))
                     return 0.0, 0.0
                 # explore mode / nothing known: drive to the best nearby unseen
