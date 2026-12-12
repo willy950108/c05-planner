@@ -100,3 +100,6 @@ cd ~/ros2_ws/c05_ours/ws && colcon build --packages-select c05_planner && source
 - [ ] 擋板延伸：靠近目標後轉一小段，用擋板把旁邊的瓶子揮倒（高分瓶穩定之後再做）。
 - [ ] 模擬改得像實車影片（瓶子卡車底、瓶推瓶、近距離漏看、轉彎打滑、障礙區角落對不準）。
 - [ ] `pi/up.sh` 裡的註解還寫 v0.2.1，Pi 更新規劃器版本後一起改。
+
+## 比賽最終版（12-12）
+分支 `version/v0.3.15-final`：Pi 上實際比賽用的版本，從 Pi 備份 `c05_v0.3.15_final.tgz` 原樣放進來（Pi 版 v0.3.13 ＋ 加速預設組 ＋ 固定 26 點地圖、顏色由鏡頭決定、轉向 2.0、探索模式不再假設黃瓶在菱形）。Pi 端檔案（up.sh、run_planner.sh、speed_mode.sh、p0313_*.yaml、plans/、guard/、startkey/）在 `pi/`。這個分支沒有合併回 main。

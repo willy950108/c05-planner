@@ -1,0 +1,3 @@
+c05_planner:
+  ros__parameters:
+    planner_params: '{"yellow_bonus": 0.0}'

@@ -320,6 +320,17 @@ class Mission:
         self._charge_meas = None
         self._charge = None
         self.charges = 0
+        # v0.3.13 (runs 46-55 review, user decisions 12-11); False / 0 = v0.3.12 behaviour
+        self.charge_confirm = True      # A2: a charge that stopped short is NOT a hit (yellow: look again)
+        self.charge_min_frac = 0.80     # A2: share of the planned distance that counts as finished
+        self.charge_stall_s = 1.2       # A4: no 4 cm of progress for this long in a charge -> blocked, next try
+        self.zone_line_need = 0.02      # A7b: green in a zone: centre may come this close to a line (part of the robot over it)
+        self.swing = True               # A3: swing the plow after a hit when the next leg goes straight on
+        self.swing_rad = 0.30
+        self.keep_merged_target = True  # C2: red / yellow target merged into another track -> keep that track
+        self._swing = None
+        self.swings = 0
+        self.blocked_charges = 0
         if not glance:
             self.scan_mid = False   # glance:=false turns every extra look off (run 44)
         self.nudge = nudge          # v0.3.7: bend the path a little to hit a bottle 8-20 cm beside it
@@ -427,7 +438,8 @@ class Mission:
             if self.req_mode == "prior":
                 self.log("prior file unusable (%s) -> falling back to Mode A" % problems)
             # soft priors: yellow in the diamonds, green inside the obstacle zones
-            for dx, dy in self.f.diamonds:
+            # v0.3.15 (12/12 venue): diamonds can hold any colour, yellow is not fixed there
+            for dx, dy in (self.f.diamonds if getattr(self, "diamond_prior", False) else ()):
                 self.sb.add_prior("yellow", dx, dy, 0.8, "prior", "diamond")
             for z in self.f.zones:
                 x0, y0, x1, y1 = z["bounds"]
@@ -738,7 +750,13 @@ class Mission:
                     "time_cap", "nudge", "armed_route", "on_the_way", "glance", "scan_mid",
                     "drop_policy", "giveup_final", "glance_after_s", "circle_ortho",
                     "plow_reach", "plow_front", "plow_half", "line_max_total", "slip_detect",
-                    "relative_charge", "edge_cap")},
+                    "relative_charge", "edge_cap", "charge_confirm", "charge_min_frac", "charge_stall_s",
+                    "zone_line_need", "swing", "swing_rad", "keep_merged_target")},
+                "v0313": {"swings": self.swings, "blocked_charges": self.blocked_charges,
+                          "yellow_fixed": getattr(self.sb, "yellow_fixed", None),
+                          "planner": {k: getattr(self.pl, k, None) for k in (
+                              "sixth_red_boost", "red_frac", "green_zone_s", "green_first_r", "unvisited_bonus",
+                              "route_commit", "endgame_red_any", "endgame_skip_edge_blue")}},
                 "photo_corr": {k: v for k, v in getattr(self.f, "photo_corr", {}).items() if k != "yellow_at"},
                 "time_cap_drops": getattr(self, "time_cap_drops", 0),
                 "cruise": {"preset": self.speed_preset, "v_max": self.v_max, "w_max": self.w_max,
@@ -870,6 +888,7 @@ class Mission:
         if [(b.id, b.state) for b in self.sb.bottles] != before:
             self.dirty = True
 
+        self._keep_merged_target()
         # hit detection on the current target
         if self.target is not None and self.target.kind == "bottle":
             b = self.target.ref
@@ -942,6 +961,8 @@ class Mission:
                 else:
                     self.dirty = True
                 self.next_leg = None
+                if self.retrace is None:
+                    self._start_swing(now, pose)
             elif b.state not in live:
                 self.target = None
                 self.dirty = True
@@ -999,6 +1020,11 @@ class Mission:
                     self._wiggle = [(now + 0.5, (0.0, 1.0)), (now + 1.0, (0.0, -1.0)), (now + 1.5, (0.0, 1.0)),
                                     (now + 1.8, (0.0, 0.0))]
                     return self._wiggle[0][1]
+        # v0.3.13 A3: plow swing after a hit
+        if self._swing:
+            cmd = self._swing_step(now)
+            if cmd is not None:
+                return cmd
         # recovery (anti-stuck) has priority
         if self.recover_until is not None:
             if now < self.recover_until[0]:
@@ -1095,27 +1121,45 @@ class Mission:
         ch = self._charge
         if ch is not None:
             b = ch["ref"]
-            if t is None or t.kind != "bottle" or t.ref is not b or b.state not in ("upright", "expected") \
-                    or now - ch["t0"] > 4.0:
+            if t is None or t.kind != "bottle" or t.ref is not b or b.state not in ("upright", "expected"):
                 self._charge = None
+                return None
+            done = getattr(self, "_odo_total", 0.0) - ch["odo0"] if ch["aligned"] else 0.0
+            if now - ch["t0"] > 4.0:
+                self._charge = None
+                if self.charge_confirm:
+                    return self._charge_short(now, b, done, ch["dist"], "4 s limit")
                 return None
             err = wrap(ch["heading"] - yaw)
             if not ch["aligned"]:
                 if abs(err) < 0.06:
                     ch["aligned"], ch["odo0"] = True, getattr(self, "_odo_total", 0.0)
+                    ch["prog"] = (now, 0.0)
                 else:
                     return 0.0, math.copysign(min(self.w_max, self._turn_rate(abs(err))), err)
-            done = getattr(self, "_odo_total", 0.0) - ch["odo0"]
             nx, ny = x + 0.03 * math.cos(yaw), y + 0.03 * math.sin(yaw)
-            if done < ch["dist"] and not self._near_line_ok(nx, ny, 0.02) and done < 0.03:
+            need = self.zone_line_need if (self.zone_line_need and b.color == "green"
+                                           and self.f.in_zone(b.x, b.y) is not None) else None
+            line_ok = self._near_line_ok(nx, ny, 0.02, need=need)
+            if done < ch["dist"] and not line_ok and done < 0.03:
                 self._charge = None          # blocked right away: no hit, let the normal approach try
                 b.charge_blocked = True
                 return None
-            if done >= ch["dist"] or not self._near_line_ok(nx, ny, 0.02):
+            # A4: no progress (pushing a fallen bottle / stuck) -> stop now, not after the watchdog
+            if self.charge_stall_s and ch.get("prog"):
+                if done - ch["prog"][1] >= 0.04:
+                    ch["prog"] = (now, done)
+                elif now - ch["prog"][0] > self.charge_stall_s:
+                    self._charge = None
+                    return self._charge_short(now, b, done, ch["dist"], "no progress")
+            if done >= ch["dist"] or not line_ok:
                 self._charge = None
+                if self.charge_confirm and done < self.charge_min_frac * ch["dist"]:
+                    return self._charge_short(now, b, done, ch["dist"], "line")
                 self.sb.mark_hit(b, now)
                 self.target, self.path, self.dirty = None, [], True
                 self.log("relative charge done: %.2f m driven at %s bottle (%.2f, %.2f)" % (done, b.color, b.x, b.y))
+                self._start_swing(now, pose)
                 return 0.0, 0.0
             return 0.10, max(-self.w_max, min(self.w_max, 2.0 * err))
         if t is None or t.kind != "bottle" or not self._edge_bottle(t.ref) or getattr(t.ref, "charge_blocked", False):
@@ -1147,6 +1191,74 @@ class Mission:
         self.log("relative charge at %s bottle: bearing %.0f deg, %.2f m to drive"
                  % (b.color, math.degrees(wrap(m[1] - yaw)), dist))
         return self._charge_step(now, pose, dets)
+
+    def _charge_short(self, now, b, done, dist, why):
+        """v0.3.13 A2: the charge stopped before the plow reached the bottle.
+        Yellow (fixed spot, nearly always down): count it as a hit to be
+        confirmed by the camera (still standing -> it may be hit again).
+        Other colours: no hit; one attempt used; re-plan at once (A4)."""
+        self.blocked_charges += 1
+        b.charge_blocked = True
+        self.target, self.path, self.dirty = None, [], True
+        if b.color == "yellow":
+            b.recheck = True
+            self.sb.mark_hit(b, now)
+            self.log("relative charge short (%s): %.2f of %.2f m at yellow (%.2f, %.2f) -> look again"
+                     % (why, done, dist, b.x, b.y))
+        else:
+            b.attempts += 1
+            self.log("relative charge short (%s): %.2f of %.2f m at %s (%.2f, %.2f) -> not a hit, next try"
+                     % (why, done, dist, b.color, b.x, b.y))
+        return 0.0, 0.0
+
+    def _start_swing(self, now, pose):
+        """v0.3.13 A3: after a hit, swing the plow left-right once so a fallen
+        bottle caught in front slides off - only when the next leg goes on
+        straight (a turn does the same job) and the sweep keeps off the lines."""
+        if not self.swing:
+            return
+        x, y, yaw = pose
+        nxt = self.target
+        if nxt is not None:
+            hd = math.atan2(nxt.y - y, nxt.x - x)
+            if abs(wrap(hd - yaw)) > math.radians(35):
+                return
+        a = self.swing_rad
+        if not all(self.f.pose_ok(x, y, yaw + s * a * k / 4.0) for s in (1, -1) for k in range(1, 5)):
+            return
+        w = min(self.w_max, 1.0)
+        dt = a / w
+        self._swing = [(now + dt, (0.0, w)), (now + 3 * dt, (0.0, -w)), (now + 4 * dt, (0.0, w))]
+        self.swings += 1
+
+    def _swing_step(self, now):
+        while self._swing and now >= self._swing[0][0]:
+            self._swing.pop(0)
+        if not self._swing:
+            self._swing = None
+            return None
+        return self._swing[0][1]
+
+    def _keep_merged_target(self):
+        """v0.3.13 C2: the target track was merged into another one (photo
+        bottle + camera track): keep going for the survivor if red / yellow."""
+        t = self.target
+        if not self.keep_merged_target or t is None or t.kind != "bottle" or t.ref.state != "merged" \
+                or t.color not in ("red", "yellow"):
+            return
+        best, bd = None, 0.25
+        for b in self.sb.bottles:
+            if b.color == t.color and b.state in ("upright", "expected"):
+                d = math.hypot(b.x - t.x, b.y - t.y)
+                if d < bd:
+                    best, bd = b, d
+        if best is None:
+            return
+        from .planner import Node
+        nt = Node("bottle", best.x, best.y, self.pl.bottle_value(best), ref=best, color=best.color)
+        self.route = [nt] + [n for n in self.route[1:] if not (n.kind == "bottle" and n.ref is best)]
+        self.target = nt
+        self.log("target merged: keeping %s at (%.2f, %.2f)" % (best.color, best.x, best.y))
 
     def _touched(self, b, pad=0.06):
         """True if the robot footprint (+pad for pose error) covered the bottle
@@ -1258,7 +1370,8 @@ class Mission:
     def _compute_route(self, pose, tl):
         self.pl.endgame = bool(self.endgame_s) and tl < self.endgame_s
         self.pl.time_left = tl
-        route = self.pl.solve(pose, self._plan_time(tl), explore=True, budget_s=0.15)
+        seed = list(self.route) if (self.state == "running" and self.route) else None
+        route = self.pl.solve(pose, self._plan_time(tl), explore=True, budget_s=0.15, seed=seed)
         if route and self.on_the_way > 0:
             route = self.pl.insert_on_the_way(pose, route, self.on_the_way)
         if not route:
@@ -1513,13 +1626,14 @@ class Mission:
             return self.f.seg_margin
         return min(self.f.seg_margin, 0.02 + 0.04 * getattr(self, "dist_since_fix", 0.0))
 
-    def _near_line_ok(self, x, y, u):
+    def _near_line_ok(self, x, y, u, need=None):
         """Relaxed check for the last few cm to a bottle: the rules only call
         it out when the whole robot crosses, so the CENTRE just has to stay u
-        away from every line (u = current pose uncertainty)."""
+        away from every line (u = current pose uncertainty). need: explicit
+        centre-to-line distance (v0.3.13 A7b, greens in a zone)."""
         if not (0.02 < x < self.f.W - 0.02 and 0.02 < y < self.f.H - 0.02):
             return False
-        need = self.f.lhw + u
+        need = self.f.lhw + u if need is None else need
         for sx in self.f.segments.values():
             if seg_point_dist(x, y, *sx) < need:
                 return False
@@ -1743,7 +1857,6 @@ class Mission:
             n = int(d / 0.10)
             if any(self.f.clearance(px + (qx - px) * i / max(n, 1), py + (qy - py) * i / max(n, 1))
                    < self.cruise_clear for i in range(1, n + 1)):
-                run += 0.0
                 break
             run += d
             px, py, hd = qx, qy, h

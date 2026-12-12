@@ -7,6 +7,8 @@
 # 4. planner (photo mode automatically if ~/ros2_ws/c05_ours/bottles_prior.json exists, else explore) v0.2.1 (pre-computes route -> ARMED)
 # 5. power-button start key (tap = start, hold 2 s = restart)
 # Ctrl+C: torque off, stop everything we started, put the stock Guard back.
+#   --select  : v0.3.13 competition: plans/plan1..N -> explore -> stable chosen with the button before start
+#               (hold 1.5-4 s = next mode; light/buzzer: N blinks = plan N, long = explore, fast = stable)
 #   --explore : ignore the photo (no bottles_prior), planner finds bottles itself
 #   (IR is OFF by default since 12/10, sensors being removed; --ir turns it back on)
 #   --no-ir  : Guard ignores the IR sensors (black lines never latch it); planner told ir_safe=false.
@@ -14,15 +16,14 @@
 #   --torque : turn motor torque on once ARMED. Without it the robot cannot move.
 #   --dry    : planner commands go to /c05_ours/dry_cmd instead of the Guard (robot never moves).
 set -u
-SIDE=left; TORQUE=0; DRY=0; NOIR=1; LINE=false; FORCE=0; PMODE=auto; BATT_WARN=11.4; BATT_BLOCK=11.2
-for a in "$@"; do case $a in left|right) SIDE=$a;; --torque) TORQUE=1;; --dry) DRY=1;; --no-ir) NOIR=1;; --ir) NOIR=0;; --line) LINE=true;; --force) FORCE=1;; --explore) PMODE=explore;; esac; done
+SIDE=left; TORQUE=0; DRY=0; NOIR=1; LINE=false; FORCE=0; PMODE=auto; SELECT=0; BATT_WARN=11.4; BATT_BLOCK=11.2
+for a in "$@"; do case $a in left|right) SIDE=$a;; --torque) TORQUE=1;; --dry) DRY=1;; --no-ir) NOIR=1;; --ir) NOIR=0;; --line) LINE=true;; --force) FORCE=1;; --explore) PMODE=explore;; --select) SELECT=1;; esac; done
 C=humble
 OURS=/root/ros2_ws/c05_ours
 TRIAL=/root/ros2_ws/c05-diamond-trial-09b6a3bc53
 TEAM=/root/C05-V6-fast-prepared-20261206
 STOCK_GUARD="python3 -B -m mission.v5_robot_guard --profile $TEAM/mission/config/v6_preview_profile.json"
 V_MAX=0.18; W_MAX=1.0          # must not exceed guard/profile.json speed_mps / turn_rps
-PRESET=$(cat $HOME/ros2_ws/c05_ours/speed_preset 2>/dev/null | tr -d "[:space:]")   # v0.3.14-speed: normal|cruise|fast|fast_cruise (Guard profile must allow 0.26 / 1.3)
 ROS='source /opt/ros/humble/setup.bash'
 in_c() { docker exec $C bash -c "$ROS; $1"; }
 bg_c() { docker exec -d $C bash -c "$ROS; $1"; }
@@ -64,6 +65,21 @@ for t in $TOPICS; do
   for i in $(seq 1 20); do alive $t 3 && { say "ok $t"; break; }; [ $i = 20 ] && { say "MISSING $t"; exit 1; }; sleep 1; done
 done
 
+# 1b. camera health check (C05_OURS): frame rate must be >= CAM_MIN_HZ, else restart the camera (max 2 tries)
+CAM_MIN_HZ=${CAM_MIN_HZ:-12}
+CAMLAUNCH="ros2 launch realsense2_camera rs_launch.py enable_sync:=true align_depth.enable:=true rgb_camera.color_profile:=424x240x15 depth_module.depth_profile:=424x240x15 initial_reset:=true > /tmp/c05_camera.log 2>&1"
+camhz() { in_c "timeout 7 ros2 topic hz /camera/camera/color/image_raw 2>/dev/null | grep 'average rate' | tail -1 | awk '{print \$3}'"; }
+for try in 0 1 2; do
+  HZ=$(camhz); HZ=${HZ:-0}
+  if awk "BEGIN{exit !($HZ >= $CAM_MIN_HZ)}"; then say "camera ok ${HZ} Hz"; break; fi
+  [ $try = 2 ] && { say "CAMERA SLOW ${HZ} Hz after 2 restarts - not arming. Power-cycle the robot and try again."; exit 1; }
+  say "camera slow (${HZ} Hz < ${CAM_MIN_HZ}), restarting camera (try $((try+1))/2)"
+  docker exec $C pkill -INT -f realsense2_camera 2>/dev/null; sleep 4
+  docker exec $C pkill -KILL -f realsense2_camera 2>/dev/null; sleep 1
+  bg_c "$CAMLAUNCH"
+  for i in $(seq 1 40); do alive /camera/camera/color/image_raw 3 && break; sleep 1; done
+done
+
 # 2. Guard: team code, our profile (turn 1.5)
 docker exec $C pkill -TERM -f "mission.v5_robot_guard --profile $TEAM/mission/config/v6_preview_profile.json" 2>/dev/null && sleep 2
 GARGS=""
@@ -88,14 +104,23 @@ done
 # 4. planner (photo mode automatically if ~/ros2_ws/c05_ours/bottles_prior.json exists, else explore)
 CMD=/c05/v5/cmd_vel; [ $DRY = 1 ] && CMD=/c05_ours/dry_cmd
 IRSAFE=true; IRCOR=true; [ $NOIR = 1 ] && { IRSAFE=false; IRCOR=false; }
+if [ $SELECT = 1 ]; then
+  printf "SIDE=%s\nCMD=%s\nV_MAX=%s\nW_MAX=%s\nIRSAFE=%s\nIRCOR=%s\nLINE=%s\n" $SIDE $CMD $V_MAX $W_MAX $IRSAFE $IRCOR $LINE | docker exec -i $C bash -c "cat > /tmp/c05_planner_env"
+  docker exec $C rm -f /tmp/c05_mode
+  R=$(docker exec $C bash $OURS/run_planner.sh first)
+  say "$R"
+  echo "$R" | grep -q ARMED || { say "planner did not reach ARMED"; docker exec $C tail -5 /tmp/c05_ours_planner.log; cleanup; }
+else
 docker exec $C rm -f /tmp/c05_ours_planner.log
-bg_c "source $OURS/ws/install/setup.bash; exec ros2 run c05_planner planner --ros-args -p start:=$SIDE -p cmd_topic:=$CMD -p v_max:=$V_MAX -p w_max:=$W_MAX -p speed_preset:=${PRESET:-normal} -p ir_safe:=$IRSAFE -p ir_correct:=$IRCOR -p mode:=$PMODE $([ $PMODE = auto ] && echo -p prior_file:=$OURS/bottles_prior.json) -p line_calib_file:=$OURS/line_calib.json -p line_correct:=$LINE -p run_log_dir:=$OURS/runs $([ -f $HOME/ros2_ws/c05_ours/field_ours.json ] && echo -p field_file:=$OURS/field_ours.json) > /tmp/c05_ours_planner.log 2>&1"
+bg_c "source $OURS/ws/install/setup.bash; exec ros2 run c05_planner planner --ros-args -p start:=$SIDE -p cmd_topic:=$CMD -p v_max:=$V_MAX -p w_max:=$W_MAX -p ir_safe:=$IRSAFE -p ir_correct:=$IRCOR -p mode:=$PMODE $([ $PMODE = auto ] && echo -p prior_file:=$OURS/bottles_prior.json) -p line_calib_file:=$OURS/line_calib.json -p line_correct:=$LINE -p run_log_dir:=$OURS/runs --params-file ${C05_PARAMS:-$OURS/planner_params.yaml} $([ -f $HOME/ros2_ws/c05_ours/field_ours.json ] && echo -p field_file:=$OURS/field_ours.json) > /tmp/c05_ours_planner.log 2>&1"
 for i in $(seq 1 30); do
   if docker exec $C grep -q "ARMED" /tmp/c05_ours_planner.log 2>/dev/null; then
     say "$(docker exec $C grep ARMED /tmp/c05_ours_planner.log | tail -1 | sed 's/.*\]: //')"; break; fi
   [ $i = 30 ] && { say "planner did not reach ARMED"; docker exec $C tail -5 /tmp/c05_ours_planner.log; cleanup; }
   sleep 1
 done
+
+fi
 
 # 4b. battery check (runs so far: scores drop below ~11.2 V). Logged to runs/battery.log.
 BATT=$(in_c "timeout 5 ros2 topic echo --once /battery_state --field voltage" 2>/dev/null | head -1 | cut -c1-5)
@@ -113,7 +138,7 @@ if [ $TORQUE = 1 ]; then
 else say "torque OFF (add --torque to drive)"; fi
 
 # 6. start key (until Ctrl+C)
-say "READY: tap the power button = start, hold 2 s = restart. Ctrl+C = stop all."
-bash -c "exec -a c05_ours_keepalive sleep infinity" | ~/ros2_ws/c05_ours/startkey/run_startkey.sh &
+say "READY: tap the power button = start, hold 2 s = restart$([ $SELECT = 1 ] && echo ', before start hold 1.5-4 s = next mode'). Ctrl+C = stop all."
+bash -c "exec -a c05_ours_keepalive sleep infinity" | ~/ros2_ws/c05_ours/startkey/run_startkey.sh $([ $SELECT = 1 ] && echo --select) &
 wait
 cleanup

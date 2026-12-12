@@ -50,7 +50,10 @@ class Scoreboard:
         # v0.3.3 (run 23)
         self.field_wh = None             # (W, H) -> detections outside the field are clamped/rejected
         self.clamp_margin = 0.15         # up to this far outside: pull inside; farther: drop
-        self.cap_merge = True            # a colour over its rule count: merge/drop its weakest track
+        self.yellow_fixed = False        # v0.3.13 C3 (off in v0.3.15: yellow is not on fixed spots at the venue)
+        self.photo_recolor = False       # v0.3.15: fixed spots, colours change -> the camera re-colours a photo bottle
+        self.recolor_need = 3            # sightings of the new colour in a row (the old colour seen = reset)
+        self.cap_merge = True           # a colour over its rule count: merge/drop its weakest track
         self.far_range = 0.0             # >max_range: 1.3..far_range m may start a track (needs far_confirm sightings)
         self.far_confirm = 4
         self.reassoc_missing = True      # a re-sighting near a missing track revives it (no duplicate track)
@@ -209,7 +212,23 @@ class Scoreboard:
                 if ph:
                     near = min(ph, key=lambda bt: math.hypot(bt.x - d["x"], bt.y - d["y"]))
                     dn = math.hypot(near.x - d["x"], near.y - d["y"])
-                    if dn < 0.25 + 0.10 * r and (near.color == c or dn < 0.15):
+                    own = min([math.hypot(bt.x - d["x"], bt.y - d["y"]) for bt in self.bottles
+                               if bt.color == c and bt.state != "fallen"] or [9.0])
+                    if self.photo_recolor and near.color != c and dn < 0.12 + 0.06 * r \
+                            and own > dn + 0.15 \
+                            and near.state in ("expected", "upright", "missing") and not far:
+                        # v0.3.15: the spot is fixed, its colour is what the camera says
+                        votes = getattr(near, "cvotes", None) or {}
+                        votes = {c: votes.get(c, 0) + 1}
+                        near.cvotes = votes
+                        if votes[c] < self.recolor_need:
+                            continue
+                        self.events.append((round(now, 2), near.id, near.color, near.state, near.state,
+                                            "recolor %s -> %s" % (near.color, c)))
+                        near.color, near.cvotes = c, {}
+                        near.misses, near.miss_t0 = 0, None
+                        best = near
+                    elif dn < 0.25 + 0.10 * r and (near.color == c or dn < 0.15):
                         best = near
                     elif dn < 0.35:
                         continue          # never spawn a new bottle right next to a photo bottle
@@ -233,6 +252,8 @@ class Scoreboard:
                 used.add(nb.id)
                 continue
             used.add(best.id)
+            if getattr(best, "cvotes", None) and best.color == c:
+                best.cvotes = {}            # its own colour seen again: forget a mis-read
             a = (0.08 if best.source == "photo" else (0.3 if best.seen > 2 else 0.5))
             if best.source == "practice" and best.state == "expected":
                 a = 0.6        # practice-day position is only a hint
@@ -255,7 +276,9 @@ class Scoreboard:
                 self._set(best, "upright", now, "confirmed")
             elif best.state == "hit_pending" and now - best.hit_time > 1.5:
                 self._set(best, "upright", now, "still standing")
-                if self.no_rehit and best.color != "red":   # a red may be re-hit if on the way (route decides)
+                if getattr(best, "recheck", False):
+                    best.recheck = False        # v0.3.13 A2y: yellow charge stopped short and it still stands -> retry
+                elif self.no_rehit and best.color != "red":   # a red may be re-hit if on the way (route decides)
                     best.attempts = max(best.attempts, 99)   # v0.3.4: not chased again (on-the-way hits still count)
             elif best.state == "fallen" and getattr(best, "assumed", False) and self.confirm_fallen:
                 best.up_seen = getattr(best, "up_seen", 0) + 1
@@ -271,6 +294,9 @@ class Scoreboard:
         for bt in self.bottles:
             if bt.id in used or bt.state not in ("expected", "upright", "hit_pending"):
                 continue
+            if self.yellow_fixed and bt.color == "yellow" and bt.source != "camera" \
+                    and bt.state in ("expected", "upright"):
+                continue        # v0.3.13 C3: map yellows stand on fixed spots: never 'missing'
             if visible_fn(bt.x, bt.y):
                 bt.misses += 1
                 if self.strict_missing:

@@ -165,7 +165,7 @@ class C05Planner(Node):
                          log=lambda s: self.get_logger().info(s))
         try:
             for k, val in json.loads(g("planner_params") or "{}").items():
-                tgt = self.m.pl if hasattr(self.m.pl, k) else (self.m if hasattr(self.m, k) else None)
+                tgt = next((o for o in (self.m.pl, self.m, self.m.sb) if hasattr(o, k)), None)
                 if tgt is None:
                     self.get_logger().warn("planner_params: unknown %s" % k)
                 else:

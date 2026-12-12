@@ -1,0 +1,6 @@
+c05_planner:
+  ros__parameters:
+    planner_params: '{"yellow_bonus": 0.0, "w_max": 2.0, "photo_recolor": true}'
+    # v0.3.13 C7: refit on runs 51-55 (plans E, F, G); was 0.065,0.957 / 0.0049,0.930
+    photo_corr_x: "0.0,1.0"
+    photo_corr_y: "0.0,1.0"

@@ -79,6 +79,23 @@ class Coverage:
     def total_unseen(self):
         return self.seen.count(False)
 
+    def quadrant(self, k):
+        x, y = self.xy[k]
+        return (0 if x < self.f.W / 2 else 1) + (0 if y < self.f.H / 2 else 2)
+
+    def weighted(self, cells, bonus, thresh=0.30):
+        """v0.3.13 B1: unseen cells in a quarter of the field that is still
+        mostly unseen count (1 + bonus) times (drives the search to new areas)."""
+        if not bonus:
+            return float(len(cells))
+        tot, seen = [0] * 4, [0] * 4
+        for k, s in enumerate(self.seen):
+            q = self.quadrant(k)
+            tot[q] += 1
+            seen[q] += 1 if s else 0
+        new = [tot[q] and seen[q] / float(tot[q]) < thresh for q in range(4)]
+        return sum((1.0 + bonus) if new[self.quadrant(k)] else 1.0 for k in cells)
+
 
 class Node:
     __slots__ = ("kind", "x", "y", "yaw", "value", "ref", "color", "cells")
@@ -107,6 +124,15 @@ class Planner:
         self.rng = random.Random(seed)
         self.viewpoints = self._make_viewpoints()
         self.last_route = []
+        # v0.3.13 (runs 46-55 review, user decisions 12-11); 0 / False = v0.3.12 behaviour
+        self.sixth_red_boost = 10.0   # A1: 5 reds down -> the 6th red is worth this much more
+        self.red_frac = 0.85          # C4: every red of the route must be done within this share of the time
+        self.green_zone_s = 6.0       # A6/A7: s to get in and out of an obstacle zone for a green
+        self.green_first_r = 0.30     # A5: a red this close to a planned green is hit after the green
+        self.unvisited_bonus = 1.0    # B1: unseen cells in a mostly unseen quarter count (1 + this)
+        self.route_commit = 0.25      # C1: a new route must be this much better to replace the current one
+        self.endgame_red_any = True   # A8: last seconds: any red that fits in time may be planned
+        self.endgame_skip_edge_blue = True   # A8: last seconds: no blues next to a line
 
     # ---------- candidate exploration viewpoints ----------
     def _make_viewpoints(self, step=0.30):
@@ -210,7 +236,7 @@ class Planner:
                 continue
             nd = Node("explore", x, y, 0.0, yaw=yaw)
             nd.cells = [c for c in self._lap_view_cells(idx) if not self.cov.seen[c]]
-            nd.value = self._per_cell * len(nd.cells)
+            nd.value = self._per_cell * self.cov.weighted(nd.cells, self.unvisited_bonus)
             nd.ref = idx
             out.append(nd)
             if len(out) >= k:
@@ -235,7 +261,7 @@ class Planner:
                 continue
             nd = Node("explore", vp[0], vp[1], 0.0, yaw=None)
             nd.cells = [c for c in self.cov.view_cells(vp) if not self.cov.seen[c]]
-            nd.value = self._per_cell * len(nd.cells)
+            nd.value = self._per_cell * self.cov.weighted(nd.cells, self.unvisited_bonus)
             nd.ref = ("free", vp)
             out.append(nd)
             if len(out) >= k:
@@ -265,7 +291,7 @@ class Planner:
             if n.kind == "explore":
                 cells.update(n.cells)
         if cells:
-            val += self._per_cell * len(cells)
+            val += self._per_cell * self.cov.weighted(cells, self.unvisited_bonus)
         reds = sum(1 for n in nodes if n.kind == "bottle" and n.color == "red")
         reds_done = self.sb.reds_done_for_plan()
         if reds and reds_done + reds >= self.sb.rules["counts"]["red"]:
@@ -286,9 +312,16 @@ class Planner:
                 t += self.turn(h, n.yaw) + 0.3
                 h = n.yaw
             else:
-                t += self.hit_overhead
+                t += self.hit_overhead + self.zone_time(n)
             px, py, prev = n.x, n.y, idx
         return t
+
+    def zone_time(self, n):
+        """v0.3.13 A7: a green inside an obstacle zone costs the way in and out."""
+        if self.green_zone_s and n.kind == "bottle" and n.color == "green" \
+                and self.f.in_zone(n.x, n.y) is not None:
+            return self.green_zone_s
+        return 0.0
 
     # ---------- solver ----------
     def build_nodes(self, pose, explore=True):
@@ -300,12 +333,16 @@ class Planner:
             reds_done = self.sb.reds_done_for_plan()
             reds_live = sum(1 for b in self.sb.targets() if b.color == "red" and b.attempts < self.max_attempts)
             bonus_open = reds_done + reds_live >= self.sb.rules["counts"]["red"]
+        rc = self.sb.rules["counts"]["red"]
+        last_red = self.sixth_red_boost and self.sb.reds_done_for_plan() >= rc - 1
         for b in self.sb.targets():
             if b.attempts >= self.max_attempts:
                 continue
             if endgame and self.grid.distance(pose[:2], (b.x, b.y)) > getattr(self, "endgame_dist", 1.5) \
-                    and not (b.color == "red" and bonus_open):
+                    and not (b.color == "red" and (bonus_open or self.endgame_red_any)):
                 continue
+            if endgame and self.endgame_skip_edge_blue and b.color == "blue" and self.f.clearance(b.x, b.y) < 0.03:
+                continue     # v0.3.13 A8: no line-side blues in the last seconds
             cx, cy, cr = self.f.circle
             if math.hypot(b.x - cx, b.y - cy) < cr + self.circle_keepout:
                 continue   # hitting it would push the robot toward the centre circle
@@ -315,6 +352,8 @@ class Planner:
             val = self.bottle_value(b)
             if b.color == "yellow":
                 val += self.yellow_bonus     # team rule: both yellows always in the plan
+            if b.color == "red" and last_red:
+                val += self.sixth_red_boost  # v0.3.13 A1: the 6th red (2 + 3 bonus) first
             nodes.append(Node("bottle", b.x, b.y, val, ref=b, color=b.color))
         if explore:
             ex = self.explore_nodes(pose)
@@ -360,7 +399,9 @@ class Planner:
                 inroute.add(id(b))
         return out
 
-    def solve(self, pose, time_left, explore=True, budget_s=0.25, max_bottles=14):
+    def solve(self, pose, time_left, explore=True, budget_s=0.25, max_bottles=14, seed=None):
+        """seed: the route being driven now (v0.3.13 C1). It is kept, with new
+        bottles inserted, unless a new order is route_commit better."""
         nodes = self.build_nodes(pose, explore)
         # cap the problem size: keep the most promising bottles (value / distance)
         bn = [n for n in nodes if n.kind == "bottle"]
@@ -380,7 +421,7 @@ class Planner:
                     D[(i, j)] = self.travel((nodes[i].x, nodes[i].y), (nodes[j].x, nodes[j].y))
         reachable = [i for i in range(n) if D[(None, i)] < float("inf")]
 
-        def rt(seq):
+        def rt(seq, red_t=None):
             t = 0.0
             px, py, h = pose
             prev = None
@@ -393,9 +434,35 @@ class Planner:
                     t += self.turn(h, nd.yaw) + 0.3
                     h = nd.yaw
                 else:
-                    t += self.hit_overhead
+                    t += self.hit_overhead + self.zone_time(nd)
+                if red_t is not None and nd.kind == "bottle" and nd.color == "red":
+                    red_t[0] = t
                 px, py, prev = nd.x, nd.y, i
             return t
+
+        greens = [i for i in range(n) if nodes[i].kind == "bottle" and nodes[i].color == "green"]
+        after_green = {}     # A5: red index -> green index it must follow
+        if self.green_first_r:
+            for i in range(n):
+                if nodes[i].kind == "bottle" and nodes[i].color == "red":
+                    for g in greens:
+                        if math.hypot(nodes[i].x - nodes[g].x, nodes[i].y - nodes[g].y) < self.green_first_r:
+                            after_green[i] = g
+
+        def ok(seq):
+            """Fits the time; v0.3.13: reds not at the very end (C4), a red next
+            to a planned green comes after that green (A5)."""
+            rr = [0.0]
+            if rt(seq, rr) > time_left:
+                return False
+            if self.red_frac and time_left > 15.0 and rr[0] > self.red_frac * time_left:
+                return False
+            if after_green:
+                pos = {i: k for k, i in enumerate(seq)}
+                for r, g in after_green.items():
+                    if r in pos and g in pos and pos[r] < pos[g]:
+                        return False
+            return True
 
         def rv(seq):
             return self.route_value([nodes[i] for i in seq])
@@ -410,9 +477,9 @@ class Planner:
                 for i in left:
                     for pos in range(len(seq) + 1):
                         s2 = seq[:pos] + [i] + seq[pos:]
-                        t2 = rt(s2)
-                        if t2 > time_left:
+                        if not ok(s2):
                             continue
+                        t2 = rt(s2)
                         dv = rv(s2) - base_v
                         sc = dv / max(0.2, t2 - base_t)
                         if noise:
@@ -433,7 +500,7 @@ class Planner:
                     for j in range(i + 1, len(seq)):
                         s2 = seq[:i] + seq[i:j + 1][::-1] + seq[j + 1:]
                         t2 = rt(s2)
-                        if t2 < bt - 1e-6:
+                        if t2 < bt - 1e-6 and ok(s2):
                             seq, bt, improved = s2, t2, True
             return seq
 
@@ -448,7 +515,7 @@ class Planner:
                 for i in left:
                     for pos in range(len(seq) + 1):
                         s2 = seq[:pos] + [i] + seq[pos:]
-                        if rt(s2) <= time_left:
+                        if ok(s2):
                             g = rv(s2) - bv
                             if best is None or g > best[0]:
                                 best = (g, s2, i)
@@ -466,6 +533,27 @@ class Planner:
             v = rv(s)
             if v > best_v + 1e-6 or (abs(v - best_v) < 1e-6 and rt(s) < rt(best)):
                 best, best_v = s, v
+        if seed and self.route_commit:
+            # C1: keep driving the current order (new bottles may be inserted)
+            # unless the new order is clearly better
+            idx = {}
+            for i, nd in enumerate(nodes):
+                if nd.kind == "bottle":
+                    idx[id(nd.ref)] = i
+            sseq = []
+            for sn in seed:
+                if sn.kind == "bottle" and id(sn.ref) in idx and idx[id(sn.ref)] not in sseq:
+                    cand = sseq + [idx[id(sn.ref)]]
+                    if ok(cand):
+                        sseq = cand
+            if sseq:
+                sseq = fill(sseq)
+                sv = rv(sseq)
+                if best_v <= sv * (1.0 + self.route_commit) + 1e-6:
+                    best, best_v = sseq, sv
+                    self.last_commit = True
+                else:
+                    self.last_commit = False
         route = [nodes[i] for i in best]
         self.last_route = route
         self.last_route_time = rt(best)
